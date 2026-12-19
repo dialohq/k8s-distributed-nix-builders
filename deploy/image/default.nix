@@ -1,6 +1,7 @@
 {pkgs, package, githubRunner ? null}: let
   nix = pkgs.nixVersions.latest;
-  runtime = with pkgs; [nix bash coreutils tini util-linux findutils gnugrep gnused gnutar gzip git gcc gnumake pkg-config cacert python3 nfs-utils iana-etc package] ++ pkgs.lib.optionals (githubRunner != null) [githubRunner pkgs.openssh pkgs.jq pkgs.nix-fast-build pkgs.rsync];
+  ci = import ../ci-tools.nix {inherit pkgs;};
+  runtime = with pkgs; [nix bash coreutils tini util-linux findutils gnugrep gnused gnutar gzip git gcc gnumake pkg-config cacert python3 nfs-utils iana-etc package] ++ pkgs.lib.optionals (githubRunner != null) [githubRunner pkgs.openssh pkgs.jq ci.nix-fast-build ci.iets pkgs.rsync];
   runtimeJSON = pkgs.writeText "runtime.json" (builtins.toJSON ({
     inherit runtime nix;
     seed = runtime ++ [pkgs.path];
@@ -19,7 +20,10 @@
       min-free = 0
       auto-optimise-store = false
     '';
-  } // pkgs.lib.optionalAttrs (githubRunner != null) {githubRunner = "${githubRunner}/bin/Runner.Listener";}));
+  } // pkgs.lib.optionalAttrs (githubRunner != null) {
+    githubRunner = "${githubRunner}/bin/Runner.Listener";
+    nixFastBuild = "${ci.nix-fast-build}/bin/nix-fast-build";
+  }));
   files = pkgs.runCommand "distributed-nix-image-files" {} ''
     mkdir -p $out/{bin,etc/distributed-nix,etc/nix,etc/ssl/certs,tmp,root,work,run}
     cp ${runtimeJSON} $out/etc/distributed-nix/runtime.json
@@ -39,6 +43,11 @@ in pkgs.dockerTools.buildLayeredImage {
     rm -rf etc/distributed-nix
     mkdir -p etc/distributed-nix usr/bin
     ln -sf ${package}/bin/distributed-nix bin/distributed-nix
+    ${pkgs.lib.optionalString (githubRunner != null) ''
+      mkdir -p opt/distributed-nix/bin
+      ln -s ${package}/bin/distributed-nix opt/distributed-nix/bin/nix
+      ln -s ${package}/bin/distributed-nix opt/distributed-nix/bin/nix-fast-build
+    ''}
     ln -sf /proc/mounts etc/mtab
     cp ${files}/etc/distributed-nix/runtime.json etc/distributed-nix/runtime.json
     rm -f etc/passwd etc/group

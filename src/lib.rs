@@ -16,6 +16,7 @@ pub mod online_rpc;
 pub mod transport;
 
 pub mod arc_client;
+pub mod ci;
 pub mod job_cgroup;
 pub mod linux;
 pub mod pod;

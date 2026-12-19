@@ -34,6 +34,8 @@ pub const POISON: &str = "/run/distributed-nix-runner-poisoned";
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Runtime {
     pub program: PathBuf,
+    pub nix: PathBuf,
+    pub fast_build: PathBuf,
     pub cgroup: PathBuf,
     pub work: PathBuf,
     pub database: PathBuf,
@@ -60,6 +62,8 @@ pub fn prepare() -> Result<()> {
     std::os::unix::fs::chown("/work/cache", Some(1001), Some(1001))?;
     let runtime = Runtime {
         program: program.into(),
+        nix: PathBuf::from(image["nix"].as_str().context("runtime Nix")?).join("bin/nix"),
+        fast_build: image["nixFastBuild"].as_str().context("runtime nix-fast-build")?.into(),
         cgroup,
         work: "/work/arc".into(),
         database: "/var/lib/distributed-nix/runner-starts.sqlite".into(),
@@ -215,7 +219,10 @@ async fn execute(
 
     let mut runner = Command::new(&runtime.program);
     runner.args(["run", "--jitconfig", &start.jit_config]).env_clear()
-        .env("PATH", std::env::var("PATH")?).env("HOME", work).env("RUNNER_ROOT", work)
+        .env("PATH", format!("/opt/distributed-nix/bin:{}", std::env::var("PATH")?))
+        .env("DISTRIBUTED_NIX_REAL_NIX", &runtime.nix)
+        .env("DISTRIBUTED_NIX_REAL_FAST_BUILD", &runtime.fast_build)
+        .env("HOME", work).env("RUNNER_ROOT", work)
         .env("XDG_CACHE_HOME", "/work/cache")
         .env("USER", "runner").env("LOGNAME", "runner").env("LANG", "C.UTF-8")
         .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
@@ -223,7 +230,9 @@ async fn execute(
         .env("ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE", "true")
         .env("GITHUB_ACTIONS_RUNNER_EXTRA_USER_AGENT", start.user_agent)
         .env("CIBOX_NODE", &runtime.node).env("CIBOX_POD_UID", id)
-        .env("NIX_CONFIG", format!("store = unix://{}\nexperimental-features = nix-command flakes ca-derivations\nflake-registry =\nmax-jobs = 2\ncores = 0\n", socket.display()))
+        .env("NIX_DAEMON_SOCKET_PATH", socket)
+        .env("NIX_REMOTE", "daemon")
+        .env("NIX_CONFIG", "experimental-features = nix-command flakes ca-derivations\nflake-registry =\n")
         .current_dir(work).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     group.attach(&mut runner, true)?;
     let mut runner = runner.spawn()?;
@@ -449,6 +458,8 @@ mod tests {
     fn runtime(base: &Path) -> Runtime {
         Runtime {
             program: base.join("never-execute"),
+            nix: base.join("nix"),
+            fast_build: base.join("nix-fast-build"),
             cgroup: base.join("no-cgroups"),
             work: base.join("work"),
             database: base.join("starts.sqlite"),

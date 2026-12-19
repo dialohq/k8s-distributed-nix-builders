@@ -2,6 +2,7 @@
 """Exercise the unprivileged ARC image and real runner failure cleanup on Kubernetes."""
 import argparse
 import json
+from pathlib import Path
 import subprocess
 import time
 import uuid
@@ -78,6 +79,14 @@ print(n)
         if count:
             owners.append(builder)
     assert len(owners) == 1, owners
+    runtime = json.loads(kube('exec', owners[0], '--', 'cat', '/run/distributed-nix-arc.json'))
+    with Path(__file__).with_name('ci-smoke.sh').open() as smoke:
+        subprocess.run(['kubectl', '-n', a.namespace, 'exec', '-i', owners[0], '--',
+                        'setpriv', '--reuid=1001', '--regid=1001', '--clear-groups',
+                        'env', 'DISTRIBUTED_NIX_REAL_NIX=' + runtime['nix'],
+                        'DISTRIBUTED_NIX_REAL_FAST_BUILD=' + runtime['fast_build'],
+                        'NIX_DAEMON_SOCKET_PATH=/run/distributed-nix-runner/socket',
+                        'bash', '-s'], stdin=smoke, check=True, timeout=180)
     print(json.dumps({'unprivileged_arc_attachment': 'passed', 'runner_failure_cleanup': 'passed',
                       'builder': owners[0], 'client_uid': uid, 'host_paths': 0}))
 finally:
