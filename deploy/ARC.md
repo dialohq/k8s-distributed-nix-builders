@@ -90,6 +90,11 @@ Other workloads, including VMs on the host, affect these measurements.
 
 `distributed-nix ci` runs the same build pipeline with optional plan reuse.
 Outside the ARC image, put Nix, nix-fast-build 1.4 and iets 0.4.1 on PATH.
+Projects can import [ci-tools.nix](ci-tools.nix) from the pinned builder
+revision. Its `packages pkgs` attribute supplies both packages. Its `bootstrap`
+attribute provides the hash-checked evaluator file for preparing the tools
+before nixpkgs is loaded. Install that file with executable permissions.
+
 For a single source, start with the following command.
 
 ```sh
