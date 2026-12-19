@@ -109,7 +109,9 @@ impl Node {
         let Some(_gate) = Lock::try_exclusive(&self.base.join("maintenance.lock"))? else {
             return Ok(json!({"deferred":"native clients active"}));
         };
-        let _operation = Lock::acquire(&self.base.join("online-operation.lock"), false)?;
+        let Some(_operation) = Lock::try_exclusive(&self.base.join("online-operation.lock"))? else {
+            return Ok(json!({"deferred":"online operation active"}));
+        };
         ensure!(
             self.base.join("ready").exists(),
             "store recovery incomplete"
@@ -121,9 +123,13 @@ impl Node {
         if self.base.join("online-gc.json").exists() {
             return Ok(json!({"deferred":"online GC active"}));
         }
-        self.prune_client_roots(pods)?;
-        let _roots = Lock::acquire(&self.base.join("online-roots.lock"), false)?;
-        let _admit = Lock::acquire(&self.base.join("admit.lock"), false)?;
+        let Some(roots) = Lock::try_exclusive(&self.base.join("online-roots.lock"))? else {
+            return Ok(json!({"deferred":"client roots active"}));
+        };
+        let Some(_admit) = Lock::try_exclusive(&self.base.join("admit.lock"))? else {
+            return Ok(json!({"deferred":"store admission or transfer active"}));
+        };
+        self.prune_client_roots_locked(pods, &roots)?;
         let mut db = Admissions::open(&self.base.join("admissions"))?;
         let pending = db.relocations()?;
         if pending.is_empty() {

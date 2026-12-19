@@ -159,7 +159,15 @@ pub fn pin_runtime(paths: &[String]) -> Result<Value> {
 
 impl Node {
     pub fn prune_client_roots(&self, pods: &BTreeSet<String>) -> Result<()> {
-        let _gate = Lock::acquire(&self.base.join("online-roots.lock"), false)?;
+        let gate = Lock::acquire(&self.base.join("online-roots.lock"), false)?;
+        self.prune_client_roots_locked(pods, &gate)
+    }
+
+    pub(crate) fn prune_client_roots_locked(
+        &self,
+        pods: &BTreeSet<String>,
+        _roots: &Lock,
+    ) -> Result<()> {
         let directory = self.base.join("client-roots");
         fs::create_dir_all(&directory)?;
         for entry in fs::read_dir(&directory)? {
