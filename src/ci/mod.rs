@@ -253,6 +253,39 @@ fn nix_command(args: &[OsString], managed: bool) -> Result<()> {
         .into())
 }
 
+fn develop(args: &[OsString]) -> Result<()> {
+    let usage = "distributed-nix develop FLAKE --command PROGRAM [ARGS...]";
+    if args == ["--help"] {
+        println!("{usage}");
+        return Ok(());
+    }
+    ensure!(
+        args.len() >= 3 && !args[0].as_encoded_bytes().starts_with(b"-") && args[1] == "--command",
+        "{usage}"
+    );
+    let config = Config::from_env()?;
+    let (grant, _lease) = capacity::acquire("develop", Request::Launch)?;
+    let workers = config.workers.min(grant.count * grant.cores);
+    Err(Command::new("iets")
+        .args([
+            "nix",
+            "--iets-option",
+            "nix-fallback",
+            "never",
+            "--iets-option",
+            "workers",
+            &workers.to_string(),
+            "--max-jobs",
+            &grant.count.to_string(),
+            "--cores",
+            &grant.cores.to_string(),
+            "develop",
+        ])
+        .args(args)
+        .exec()
+        .into())
+}
+
 fn iets(mut args: Vec<String>) -> Result<()> {
     let config = Config::from_env()?;
     let (label, base) = match take(&mut args, "--ci-group")?.as_deref() {
@@ -333,6 +366,7 @@ pub fn dispatch() -> Option<Result<()>> {
     }
     let op = args.next()?;
     match op.to_str()? {
+        "develop" => Some(develop(&args.collect::<Vec<_>>())),
         "ci-nix" => Some(nix_command(&args.collect::<Vec<_>>(), true)),
         "ci" | "ci-iets" | "ci-eval" => Some((|| {
             let args = args

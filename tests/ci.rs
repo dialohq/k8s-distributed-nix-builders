@@ -80,6 +80,28 @@ fn remote_invocations_avoid_local_callbacks() -> Result<()> {
 }
 
 #[test]
+fn develop_requires_a_flake_and_a_command() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for args in [
+        "",
+        ".#ci",
+        ".#ci --command",
+        "--help --command true",
+        ".#ci --profile x",
+    ] {
+        let out = Command::new(PROGRAM)
+            .env("DISTRIBUTED_NIX_CAPACITY_DIR", temp.path().join("unused"))
+            .arg("develop")
+            .args(args.split_whitespace())
+            .output()?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stderr)?.contains("develop FLAKE --command"));
+    }
+    assert!(!temp.path().join("unused").exists());
+    Ok(())
+}
+
+#[test]
 fn invalid_check_selection_never_starts_evaluation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let file = temp.path().join("config");

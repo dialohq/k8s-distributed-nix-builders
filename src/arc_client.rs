@@ -19,6 +19,7 @@ type Token = tonic::metadata::MetadataValue<tonic::metadata::Ascii>;
 async fn reserve(
     address: &str,
     id: &str,
+    pool: &str,
     token: Token,
     max_attached: u64,
 ) -> Result<Reservation, Status> {
@@ -38,6 +39,7 @@ async fn reserve(
         .try_send(RunnerInput {
             message: Some(runner_input::Message::Claim(RunnerClaim {
                 id: id.into(),
+                pool: pool.into(),
                 max_attached,
             })),
         })
@@ -60,6 +62,7 @@ async fn reserve(
 pub(crate) async fn choose<'a>(
     nodes: &'a [String],
     id: &str,
+    pool: &str,
     token: &Token,
     waiting: &mut Vec<String>,
 ) -> Result<Option<(&'a str, Reservation)>> {
@@ -70,13 +73,14 @@ pub(crate) async fn choose<'a>(
     let started = tokio::time::Instant::now();
     while !candidates.is_empty() {
         let mut next = Vec::new();
+        let mut next_limit = u64::MAX;
         let timeout = if limit == 0 {
             Duration::from_secs(5)
         } else {
             budget
         };
         for address in candidates {
-            let claim = reserve(address, id, token.clone(), limit);
+            let claim = reserve(address, id, pool, token.clone(), limit);
             let result = match tokio::time::timeout(timeout, claim).await {
                 Ok(result) => result,
                 Err(_) if limit != 0 => {
@@ -88,6 +92,13 @@ pub(crate) async fn choose<'a>(
             match result {
                 Ok(slot) => return Ok(Some((address, slot))),
                 Err(status) if status.code() == tonic::Code::Aborted && limit != 0 => {
+                    let hint = status
+                        .metadata()
+                        .get(crate::runner::NEXT_LIMIT)
+                        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                        .filter(|&value| value > limit)
+                        .unwrap_or_else(|| limit.saturating_add(1));
+                    next_limit = next_limit.min(hint);
                     next.push(address);
                 }
                 Err(status)
@@ -104,11 +115,11 @@ pub(crate) async fn choose<'a>(
                 Err(status) => return Err(status.into()),
             }
         }
-        if next.len() <= 1 || started.elapsed() >= budget {
+        if next.len() <= 1 || next_limit == u64::MAX || started.elapsed() >= budget {
             next.append(&mut slow);
             limit = 0;
         } else {
-            limit += 1;
+            limit = next_limit;
         }
         candidates = next;
     }
@@ -140,6 +151,7 @@ pub async fn run() -> Result<i32> {
     config.validate()?;
     let token: Token = format!("Bearer {}", config.token()?).parse()?;
     let id = std::env::var("DISTRIBUTED_NIX_POD_UID")?;
+    let scale_set = std::env::var("DISTRIBUTED_NIX_RUNNER_POOL").unwrap_or_default();
     let jit = std::env::var("ACTIONS_RUNNER_INPUT_JITCONFIG")
         .context("ARC did not supply JIT configuration")?;
     let agent = std::env::var("GITHUB_ACTIONS_RUNNER_EXTRA_USER_AGENT").unwrap_or_default();
@@ -161,7 +173,7 @@ pub async fn run() -> Result<i32> {
         let mut waiting = Vec::new();
         let reservation = tokio::select! {
             _ = &mut stopping => return Ok(143),
-            result = choose(&config.nodes, &id, &token, &mut waiting) => result?,
+            result = choose(&config.nodes, &id, &scale_set, &token, &mut waiting) => result?,
         };
         if let Some((address, (sender, mut response))) = reservation {
             sender

@@ -6,12 +6,20 @@ ARC supplies its normal JIT configuration; the client reserves one builder over
 an authenticated bidirectional gRPC stream before sending that configuration.
 `builders.runnerSlots` controls concurrent jobs per builder (default: one).
 Clients try ready builders in a rotated order, first looking for a builder
-with no attachments. If each has a listener, they raise the occupancy limit
-one slot at a time. Full or unavailable builders skip the remaining rounds.
+with no attachments. Occupied builders return the next limit to try. The
+client takes the lowest offer and the builder checks it again atomically.
+Full or unavailable builders skip the remaining rounds.
 Slow endpoints get a second chance after responsive ones. The builder
 enforces its slot count even if several clients arrive together.
-Placement counts standby listeners as well as running jobs. GitHub assigns
-work to listeners, and each job samples current resources when it starts.
+
+Set `DISTRIBUTED_NIX_RUNNER_POOL` on each ARC client to its scale set
+name (up to 64 letters, digits or hyphens). With a pool name, builders
+prefer fewer waiting listeners for the same pool, then fewer attachments
+overall. Without it they count all attachments. A runner counts as waiting
+until `Runner.Worker` is visible in its cgroup. Missing process information
+only affects the preference. GitHub assigns work to listeners, and each
+job samples resources when it starts.
+
 Additional ARC pods wait for capacity. Size ARC's maximum runner count against
 `builders.replicas * builders.runnerSlots`; attachment pods do not add capacity.
 Concurrent jobs have separate workspaces, Nix daemons, root leases and cgroups,
@@ -77,6 +85,12 @@ output links. Misses, direct `nix build`, `nix flake check`, `nix print-dev-env`
 and shell startup take a job and core allocation. `nix eval` reserves a single
 slot. Explicit Nix job or core flags pass through. The launch reservation
 ends when `nix develop`, `nix shell` or `nix run` hands off to the payload.
+
+Use `distributed-nix develop .#ci --command PROGRAM [ARGS...]` to run a
+command in a flake shell with `iets nix develop`. The launcher sizes
+parallelism from the same job and core allocation, capped by the configured
+worker count. It passes the program its arguments directly and returns its
+exit status. ARC gives each job a separate iets cache under its workspace.
 
 Admission samples CPU affinity and idle ticks, available memory and full
 memory pressure. It also checks the job's cgroup v2 ancestors for CPU quotas

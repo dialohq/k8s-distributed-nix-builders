@@ -44,6 +44,8 @@ message RunnerClaim {
   string id = 1;
   // Zero allows any free slot. ABORTED means the client may retry with a higher limit.
   uint64 max_attached = 2;
+  // Optional scale set whose idle listeners should be spread across builders.
+  string pool = 3;
 }
 message RunnerStart { string jit_config = 1; string user_agent = 2; }
 message RunnerInput {
