@@ -180,6 +180,30 @@ fn reserve(dir: &Path, room: Room, request: Request, pid: u32) -> Result<Option<
     Ok(Some((grant, lease)))
 }
 
+fn split(room: Room, booked: &Booked, ceiling: usize, bases: u64) -> Option<(usize, usize)> {
+    let request = Request::Evaluate {
+        ceiling,
+        base: bases.checked_add(PER_JOB)?,
+    };
+    let workers = request.grant(room, booked)?.count;
+    (workers >= 4).then_some((workers / 2, workers.div_ceil(2)))
+}
+
+pub(super) fn eval_split(ceiling: usize, config: &super::Config) -> Result<Option<(usize, usize)>> {
+    if ceiling < 4 {
+        return Ok(None);
+    }
+    let bases = config
+        .eval_memory_mib
+        .checked_add(config.base_memory_mib)
+        .and_then(|n| n.checked_mul(headroom::MIB))
+        .context("oversized evaluator budgets")?;
+    let room = headroom::sample(None)?;
+    let dir = directory()?;
+    let _guard = Lock::acquire(&dir.join("lock"), false)?;
+    Ok(split(room, &reservations(&dir)?, ceiling, bases))
+}
+
 pub(super) fn acquire(label: &str, request: Request) -> Result<(Grant, Lock)> {
     let dir = directory()?;
     let start = Instant::now();
@@ -197,14 +221,14 @@ pub(super) fn acquire(label: &str, request: Request) -> Result<(Grant, Lock)> {
                 Some((Grant { count, cores }, _)) => format!("{count} jobs x {cores} cores"),
                 None => "waiting".to_owned(),
             };
-            eprintln!(
+            super::report(format_args!(
                 "capacity {label}: {detail}, {}/{} idle CPUs, {:.1} GiB after reserve, full PSI {}%, wait {:.2}s",
                 room.idle,
                 room.cpus,
                 room.memory as f64 / GIB as f64,
                 room.pressure,
                 elapsed.as_secs_f64()
-            );
+            ));
             report = elapsed + Duration::from_secs(15);
         }
         if let Some(reserved) = grant {
@@ -303,6 +327,57 @@ mod tests {
                     (n > 0).then_some(Grant { count: n, cores: 1 })
                 );
             }
+        }
+    }
+
+    #[test]
+    fn concurrent_groups_share_the_worker_limit_and_leave_one_build_slot() {
+        let none = Booked::default();
+        let bases = 10 * GIB;
+        let need = bases + PER_JOB + 4 * PER_WORKER;
+        assert_eq!(split(ROOM, &none, 6, bases), Some((3, 3)));
+        assert_eq!(split(ROOM, &none, 5, bases), Some((2, 3)));
+        assert_eq!(split(ROOM, &none, 3, bases), None);
+        assert_eq!(
+            split(
+                Room {
+                    memory: need,
+                    ..ROOM
+                },
+                &none,
+                6,
+                bases
+            ),
+            Some((2, 2))
+        );
+        let booked = Booked {
+            bytes: PER_JOB,
+            ..Booked::default()
+        };
+        assert_eq!(
+            split(
+                Room {
+                    memory: need,
+                    ..ROOM
+                },
+                &booked,
+                6,
+                bases
+            ),
+            None
+        );
+        for room in [
+            Room {
+                memory: need - 1,
+                ..ROOM
+            },
+            Room { idle: 3, ..ROOM },
+            Room {
+                pressure: 1.0,
+                ..ROOM
+            },
+        ] {
+            assert_eq!(split(room, &none, 6, bases), None);
         }
     }
 

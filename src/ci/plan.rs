@@ -1,15 +1,13 @@
-use super::{BASE, Config, PLAN, nix, take};
+use super::{BASE, Config, PLAN, capacity, nix, report, take};
 use crate::manifest::valid_path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    io::{BufRead, BufReader, Write},
-    os::unix::process::CommandExt,
-    path::Path,
-    process::{Command, Stdio},
+use std::{cell::RefCell, collections::BTreeMap, env, fs, io::Write, path::Path, process::Stdio};
+
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
 };
 
 type Jobs = BTreeMap<String, String>;
@@ -107,11 +105,11 @@ impl Plan {
                 "cached derivations unavailable"
             );
         }
-        eprintln!(
+        report(format_args!(
             "Reusing {} checks from {}",
             paths.len(),
             self.base.as_ref().unwrap_or(&self.flake)
-        );
+        ));
         self.jobs = paths;
         Ok(complete)
     }
@@ -163,57 +161,83 @@ fn emit(attr: &str, drv: &str, system: &str) -> Result<()> {
     Ok(())
 }
 
-fn evaluate(
-    flake: &str,
-    selector: &str,
-    budget: u64,
-    args: &[String],
-    jobs: &mut Jobs,
-) -> Result<()> {
-    let mut cmd = Command::new(env::current_exe()?);
-    cmd.args(["ci-iets", "--ci-base-memory", &budget.to_string()])
-        .args(args)
-        .args(["--select", selector, "--flake", flake])
-        .stdout(Stdio::piped());
-    let parent = std::process::id();
-    // nix-fast-build may cancel its evaluation subprocess while output is streaming.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() as u32 != parent {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn()?;
-    let result = (|| -> Result<()> {
-        let expected = system(flake, false)?;
-        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-            let line = line?;
+struct Evaluation<'a> {
+    group: &'static str,
+    flake: &'a str,
+    selector: String,
+}
+
+struct Stream<'a> {
+    args: &'a [String],
+    roots: &'a Path,
+    jobs: RefCell<&'a mut Jobs>,
+}
+
+impl Stream<'_> {
+    async fn evaluate(&self, task: &Evaluation<'_>, workers: usize) -> Result<()> {
+        let roots = self.roots.join(task.group);
+        fs::create_dir_all(&roots)?;
+        let mut cmd = Command::new(env::current_exe()?);
+        cmd.args([
+            "ci-iets",
+            "--ci-group",
+            task.group,
+            "--workers",
+            &workers.to_string(),
+            "--gc-roots-dir",
+        ])
+        .arg(roots)
+        .args(self.args)
+        .args(["--select", &task.selector, "--flake", task.flake])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+        let parent = std::process::id();
+        // nix-fast-build may cancel its evaluation subprocess while output is streaming.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        let expected = system(task.flake, false)?;
+        let mut lines =
+            BufReader::new(child.stdout.take().context("missing evaluator pipe")?).lines();
+        while let Some(line) = lines.next_line().await? {
             let value: serde_json::Value = serde_json::from_str(&line)?;
             ensure!(value["error"].is_null(), "evaluation failed: {line}");
             let row: Check = serde_json::from_value(value)?;
             check(&row.attr, &row.drv_path)?;
             ensure!(
-                row.system == expected && !jobs.contains_key(&row.attr),
+                row.system == expected && !self.jobs.borrow().contains_key(&row.attr),
                 "unexpected check: {}",
                 row.attr
             );
             writeln!(std::io::stdout().lock(), "{line}")?;
-            jobs.insert(row.attr, row.drv_path);
+            self.jobs.borrow_mut().insert(row.attr, row.drv_path);
+        }
+        let status = child.wait().await?;
+        ensure!(status.success(), "iets failed with {status}");
+        Ok(())
+    }
+
+    async fn run(&self, tasks: &[Evaluation<'_>], workers: usize, config: &Config) -> Result<()> {
+        if let [selected, base] = tasks {
+            if let Some((a, b)) = capacity::eval_split(workers, config)? {
+                tokio::try_join!(self.evaluate(selected, a), self.evaluate(base, b))?;
+                return Ok(());
+            }
+        }
+        for task in tasks {
+            self.evaluate(task, workers).await?;
         }
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
     }
-    let status = child.wait()?;
-    result?;
-    ensure!(status.success(), "iets failed with {status}");
-    Ok(())
 }
 
 fn names<'a>(keys: impl Iterator<Item = &'a String>) -> String {
@@ -225,7 +249,14 @@ fn names<'a>(keys: impl Iterator<Item = &'a String>) -> String {
 pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     let config = Config::from_env()?;
     let flake = take(&mut args, "--flake")?.context("missing flake")?;
-    let roots = super::value(&args, "--gc-roots-dir").context("missing GC roots")?;
+    let roots = take(&mut args, "--gc-roots-dir")?.context("missing GC roots")?;
+    let roots = Path::new(&roots);
+    let workers = take(&mut args, "--workers")?
+        .map(|n| n.parse::<usize>())
+        .transpose()?
+        .unwrap_or(config.workers)
+        .min(config.workers);
+    ensure!(workers > 0, "invalid evaluator worker count");
     let base = env::var(BASE).ok();
     ensure!(
         base.is_some() != config.selected_checks.is_empty(),
@@ -246,53 +277,54 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         checksum: String::new(),
     };
     let complete = match &file {
-        Some(file) if file.is_file() => {
-            plan.load(file, &config, Path::new(roots))
-                .unwrap_or_else(|e| {
-                    eprintln!("Evaluation cache miss: {e}");
-                    false
-                })
-        }
+        Some(file) if file.is_file() => plan.load(file, &config, roots).unwrap_or_else(|e| {
+            eprintln!("Evaluation cache miss: {e}");
+            false
+        }),
         _ => false,
     };
     for (attr, drv) in &plan.jobs {
         emit(attr, drv, &system_name)?;
     }
-    if let Some(base) = &plan.base {
-        let selected = names(
-            config
-                .selected_checks
-                .iter()
-                .filter(|n| !plan.jobs.contains_key(*n)),
+    let mut tasks = Vec::new();
+    let selected = names(
+        config
+            .selected_checks
+            .iter()
+            .filter(|n| !plan.jobs.contains_key(*n)),
+    );
+    if !selected.is_empty() {
+        tasks.push(Evaluation {
+            group: "selected",
+            flake: &plan.flake,
+            selector: format!("root: {{ inherit (root) {selected}; }}"),
+        });
+    }
+    if !complete {
+        let skip = names(
+            plan.jobs.keys().chain(
+                config
+                    .selected_checks
+                    .iter()
+                    .filter(|n| !plan.jobs.contains_key(*n)),
+            ),
         );
-        if !selected.is_empty() {
-            evaluate(
-                &plan.flake,
-                &format!("root: {{ inherit (root) {selected}; }}"),
-                config.eval_memory_mib,
-                &args,
-                &mut plan.jobs,
-            )?;
-        }
-        if !complete {
-            let skip = names(plan.jobs.keys());
-            evaluate(
-                base,
-                &format!("root: builtins.removeAttrs root [ {skip} ]"),
-                config.base_memory_mib,
-                &args,
-                &mut plan.jobs,
-            )?;
-        }
-    } else if !complete {
-        let skip = names(plan.jobs.keys());
-        evaluate(
-            &plan.flake,
-            &format!("root: builtins.removeAttrs root [ {skip} ]"),
-            config.eval_memory_mib,
-            &args,
-            &mut plan.jobs,
-        )?;
+        tasks.push(Evaluation {
+            group: if plan.base.is_some() { "base" } else { "full" },
+            flake: plan.base.as_ref().unwrap_or(&plan.flake),
+            selector: format!("root: builtins.removeAttrs root [ {skip} ]"),
+        });
+    }
+    if !tasks.is_empty() {
+        let stream = Stream {
+            args: &args,
+            roots,
+            jobs: RefCell::new(&mut plan.jobs),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(stream.run(&tasks, workers, &config))?;
     }
     plan.validate(&config)?;
     if let Some(file) = file {

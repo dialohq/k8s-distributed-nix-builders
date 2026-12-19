@@ -133,6 +133,13 @@ evaluation group. The optional JSON environment variable
 `DISTRIBUTED_NIX_CI_CONFIG` sets defaults for local invocations without a file.
 Size memory budgets from observed peak RSS.
 
+When both groups need evaluation, the client can split the worker ceiling
+between them. This requires at least four available workers and enough free
+memory for both groups plus a 2 GiB build slot after reservations. Each group
+checks capacity again on admission. With less headroom the groups run in
+sequence. A failed evaluation stops its sibling and leaves the previous
+plan intact.
+
 Restored derivations are rooted before use. Missing paths are re-evaluated.
 A full-tree change discards the selected checks. A base change, invalid plan
 or incompatible policy requires fresh evaluation. Every check still reaches
