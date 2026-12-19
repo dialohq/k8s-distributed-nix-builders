@@ -289,11 +289,28 @@ impl RunnerPool for Service {
                 ));
             }
         };
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("builder occupied"))?;
+        let permit = {
+            let required = if claim.max_attached == 0 {
+                1
+            } else {
+                (runtime.slots as u64).saturating_sub(claim.max_attached) + 1
+            };
+            let required =
+                u32::try_from(required).map_err(|_| Status::internal("too many builder slots"))?;
+            // Atomically check the occupancy limit and claim a slot.
+            let mut permits = self
+                .slots
+                .clone()
+                .try_acquire_many_owned(required)
+                .map_err(|_| {
+                    if required > 1 && self.slots.available_permits() > 0 {
+                        Status::aborted("builder already has runners")
+                    } else {
+                        Status::resource_exhausted("builder occupied")
+                    }
+                })?;
+            permits.split(1).expect("at least one slot acquired")
+        };
         let (sender, receiver) = mpsc::channel(16);
         let service = self.clone();
         tokio::spawn(async move {
@@ -420,7 +437,7 @@ impl RunnerPool for Service {
 mod tests {
     use super::*;
     use runner_pool_client::RunnerPoolClient;
-    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::server::TcpIncoming;
 
     #[tokio::test(flavor = "current_thread")]
     async fn contended_root_lock_keeps_rpc_runtime_available() -> Result<()> {
@@ -470,6 +487,108 @@ mod tests {
         }
     }
 
+    async fn listen(
+        service: Service,
+    ) -> Result<(
+        String,
+        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    )> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(RunnerPoolServer::new(service))
+                .serve_with_incoming(TcpIncoming::from(listener).with_nodelay(Some(true)))
+                .await
+        });
+        Ok((address, server))
+    }
+
+    #[tokio::test]
+    async fn spread_over_builders_and_fill_every_slot() -> Result<()> {
+        use crate::arc_client::choose;
+        let dir = tempfile::tempdir()?;
+        let mut nodes = Vec::new();
+        let mut servers = Vec::new();
+        let mut services = Vec::new();
+        for i in 0..3 {
+            let base = dir.path().join(i.to_string());
+            fs::create_dir(&base)?;
+            let mut runtime = runtime(&base);
+            runtime.slots = 4;
+            fs::write(&runtime.ready, b"")?;
+            let service = Service::new("test-token", Some(runtime))?;
+            let (node, server) = listen(service.clone()).await?;
+            nodes.push(node);
+            servers.push(server);
+            services.push(service);
+        }
+        let token = "Bearer test-token".parse()?;
+        let mut slots = Vec::new();
+        let claim =
+            async |n: usize| choose(&nodes, &format!("client-{n}"), &token, &mut Vec::new()).await;
+        for i in 0..4 {
+            let (a, b, c) = tokio::try_join!(claim(3 * i), claim(3 * i + 1), claim(3 * i + 2))?;
+            let mut selected = Vec::new();
+            for entry in [a, b, c] {
+                let (node, slot) = entry.unwrap();
+                selected.push(node);
+                slots.push((node, slot));
+            }
+            selected.sort();
+            selected.dedup();
+            assert_eq!(selected.len(), 3, "round {i}");
+        }
+        let mut waiting = Vec::new();
+        assert!(
+            choose(&nodes, "queued", &token, &mut waiting)
+                .await?
+                .is_none()
+        );
+        assert_eq!(waiting.len(), 3);
+        let (released, (input, mut events)) = slots.remove(1);
+        drop(input);
+        assert!(events.message().await?.is_none());
+        let (node, _slot) = choose(&nodes, "queued", &token, &mut Vec::new())
+            .await?
+            .unwrap();
+        assert_eq!(node, released);
+        for service in &services {
+            assert_eq!(service.slots.available_permits(), 0);
+            assert!(!service.runtime.as_ref().unwrap().work.exists());
+        }
+        for server in servers {
+            server.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stalled_builder_does_not_block_a_second_attachment() -> Result<()> {
+        use crate::arc_client::choose;
+        let dir = tempfile::tempdir()?;
+        let mut runtime = runtime(dir.path());
+        runtime.slots = 2;
+        fs::write(&runtime.ready, b"")?;
+        let (healthy, server) = listen(Service::new("test-token", Some(runtime))?).await?;
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let nodes = [healthy, stalled.local_addr()?.to_string()];
+        let token = "Bearer test-token".parse()?;
+        let first = choose(&nodes, "first", &token, &mut Vec::new())
+            .await?
+            .unwrap();
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            choose(&nodes, "second", &token, &mut Vec::new()),
+        )
+        .await??
+        .unwrap();
+        assert_eq!(first.0, nodes[0]);
+        assert_eq!(second.0, nodes[0]);
+        server.abort();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn attachment_reserves_without_executing_and_disconnect_releases() -> Result<()> {
         for capacity in [1, 4] {
@@ -478,21 +597,16 @@ mod tests {
             runtime.slots = capacity;
             fs::write(&runtime.ready, b"")?;
             let service = Service::new("test-token", Some(runtime.clone()))?;
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let address = listener.local_addr()?;
-            let server_service = service.clone();
-            let server = tokio::spawn(async move {
-                tonic::transport::Server::builder()
-                    .add_service(RunnerPoolServer::new(server_service))
-                    .serve_with_incoming(TcpListenerStream::new(listener))
-                    .await
-            });
+            let (address, server) = listen(service.clone()).await?;
             let mut client = RunnerPoolClient::connect(format!("http://{address}")).await?;
             let request = |token: &str, id: &str| {
                 let (sender, receiver) = mpsc::channel(2);
                 sender
                     .try_send(RunnerInput {
-                        message: Some(runner_input::Message::Claim(RunnerClaim { id: id.into() })),
+                        message: Some(runner_input::Message::Claim(RunnerClaim {
+                            id: id.into(),
+                            max_attached: 0,
+                        })),
                     })
                     .unwrap();
                 let mut request = Request::new(ReceiverStream::new(receiver));
