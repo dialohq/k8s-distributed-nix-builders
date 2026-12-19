@@ -12,21 +12,14 @@ fn execute() -> Result<()> {
         let code = tokio::runtime::Runtime::new()?.block_on(distributed_nix::arc_client::run())?;
         std::process::exit(code);
     }
-    if args
-        .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "pod-ready" | "pod-healthy"))
-    {
-        anyhow::ensure!(
-            !std::path::Path::new(distributed_nix::runner::POISON).try_exists()?,
-            "runner cleanup failed"
-        );
-        if args[0] == "pod-ready" {
-            anyhow::ensure!(
-                std::path::Path::new("/run/distributed-nix-ready").is_file(),
-                "pod recovery incomplete"
-            );
+    use distributed_nix::pod::Probe;
+    match args.first().map(String::as_str) {
+        Some("pod-healthy") => return Probe::Liveness.check(),
+        Some("pod-ready") if args.get(1).is_some_and(|s| s == "--startup") => {
+            return Probe::Startup.check();
         }
-        return Ok(());
+        Some("pod-ready") => return Probe::Readiness.check(),
+        _ => {}
     }
     if args.first().map(String::as_str) == Some("pod") {
         return distributed_nix::pod::run();
@@ -123,7 +116,13 @@ fn execute() -> Result<()> {
         match args[0].as_str() {
             "publisher" => c.publisher()?,
             "status" => c.status()?,
-            "bootstrap" => c.bootstrap(&Node::default())?,
+            "bootstrap" => {
+                let progress = args
+                    .get(1)
+                    .is_some_and(|s| s == "--notify-progress")
+                    .then(|| std::path::Path::new(distributed_nix::pod::BOOTSTRAP_PROGRESS));
+                c.bootstrap(&Node::default(), progress)?
+            }
             "publish" => c.publish(arg(&args, 1)?.parse()?, &args[2..])?,
             "reconcile" => c.reconcile(arg(&args, 1)?)?,
             _ => bail!("unknown command; use --help"),

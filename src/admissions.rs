@@ -5,7 +5,12 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    time::Duration,
+};
 
 pub struct Admissions(Connection);
 
@@ -44,6 +49,12 @@ impl Admissions {
         }
         connection.execute_batch("CREATE TABLE IF NOT EXISTS relocations (path TEXT PRIMARY KEY NOT NULL, info TEXT NOT NULL) WITHOUT ROWID;")?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS relocated_paths (path TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('mount-dir','mount-file'))) WITHOUT ROWID;")?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS covered_batches (
+                id TEXT PRIMARY KEY NOT NULL,
+                plan TEXT NOT NULL
+            ) WITHOUT ROWID;",
+        )?;
         Ok(Self(connection))
     }
 
@@ -217,6 +228,41 @@ impl Admissions {
             .prepare("SELECT id FROM batches ORDER BY id")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn known_batches(&self) -> Result<BTreeSet<String>> {
+        Ok(self
+            .0
+            .prepare(
+                "SELECT id FROM batches WHERE committed=1 UNION SELECT id FROM covered_batches",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Compacted IDs can suppress bootstrap, but are never recovery journal entries.
+    pub fn keep_covered_batches(&mut self, previous: &Self) -> Result<()> {
+        let retained = self.plan()?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut save =
+                tx.prepare("INSERT OR IGNORE INTO covered_batches(id,plan) VALUES (?1,?2)")?;
+            let mut list = previous.0.prepare(
+                "SELECT id,plan FROM covered_batches UNION ALL SELECT id,plan FROM batches WHERE committed=1"
+            )?;
+            let mut rows = list.query([])?;
+            while let Some(row) = rows.next()? {
+                let plan = row.get_ref(1)?.as_str()?;
+                let paths: BTreeMap<&str, serde::de::IgnoredAny> = serde_json::from_str(plan)?;
+                if !paths.is_empty() && paths.keys().all(|p| retained.contains_key(*p)) {
+                    save.execute(params![row.get_ref(0)?.as_str()?, plan])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn pending(&self) -> Result<Vec<String>> {

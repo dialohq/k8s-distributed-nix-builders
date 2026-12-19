@@ -94,7 +94,7 @@ spec:
             {{- end }}
           startupProbe:
             exec:
-              command: ["/bin/distributed-nix", "pod-ready"]
+              command: ["/bin/distributed-nix", "pod-ready", "--startup"]
             periodSeconds: 2
             failureThreshold: 600
           readinessProbe:
