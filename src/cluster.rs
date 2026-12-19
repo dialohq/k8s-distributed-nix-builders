@@ -192,9 +192,9 @@ impl Cluster {
         )?;
         Ok(())
     }
-    pub fn bootstrap(&self, node: &crate::node::Node) -> Result<Value> {
+    pub fn bootstrap(&self, node: &crate::node::Node, progress: Option<&Path>) -> Result<Value> {
         let _publication = self.lease()?;
-        bootstrap_metadata(node)
+        bootstrap_metadata(node, progress)
     }
     pub fn publish_to(&self, node: usize, paths: &[String], targets: &[usize]) -> Result<Value> {
         let _lease = self.lease()?;
@@ -312,13 +312,10 @@ impl Cluster {
     }
 }
 
-fn bootstrap_metadata(node: &crate::node::Node) -> Result<Value> {
-    let known: std::collections::BTreeSet<String> = {
+fn bootstrap_metadata(node: &crate::node::Node, progress: Option<&Path>) -> Result<Value> {
+    let known = {
         let _admit = Lock::acquire(&node.base.join("admit.lock"), false)?;
-        crate::admissions::Admissions::open(&node.base.join("admissions"))?
-            .ids()?
-            .into_iter()
-            .collect()
+        crate::admissions::Admissions::open(&node.base.join("admissions"))?.known_batches()?
     };
     let mut count = 0;
     let mut deferred = Vec::new();
@@ -337,6 +334,9 @@ fn bootstrap_metadata(node: &crate::node::Node) -> Result<Value> {
                 continue;
             }
             node.admit(&file, false)?;
+            if let Some(path) = progress {
+                std::fs::write(path, id)?;
+            }
             count += 1;
         }
     }
@@ -400,7 +400,9 @@ mod bootstrap_tests {
                 manifest,
             )?;
         }
-        let result = bootstrap_metadata(&node)?;
+        let progress = temp.path().join("progress");
+        let result = bootstrap_metadata(&node, Some(&progress))?;
+        assert_eq!(fs::read_to_string(&progress)?, unrelated.id()?);
         ensure!(result["admitted_batches"] == 1);
         ensure!(
             result["deferred_batches"]
@@ -416,9 +418,9 @@ mod bootstrap_tests {
                 .get(&conflict.id()?)?
                 .is_none()
         );
-        ensure!(bootstrap_metadata(&node)?["admitted_batches"] == 0);
+        ensure!(bootstrap_metadata(&node, None)?["admitted_batches"] == 0);
         fs::write(publications.join("invalid.json"), "invalid")?;
-        ensure!(bootstrap_metadata(&node).is_err());
+        ensure!(bootstrap_metadata(&node, None).is_err());
         Ok(())
     }
 }
