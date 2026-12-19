@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -29,6 +29,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 const CONFIG: &str = "/run/distributed-nix-arc.json";
+pub(crate) const NEXT_LIMIT: &str = "x-runner-next-limit";
 pub const POISON: &str = "/run/distributed-nix-runner-poisoned";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -63,7 +64,10 @@ pub fn prepare() -> Result<()> {
     let runtime = Runtime {
         program: program.into(),
         nix: PathBuf::from(image["nix"].as_str().context("runtime Nix")?).join("bin/nix"),
-        fast_build: image["nixFastBuild"].as_str().context("runtime nix-fast-build")?.into(),
+        fast_build: image["nixFastBuild"]
+            .as_str()
+            .context("runtime nix-fast-build")?
+            .into(),
         cgroup,
         work: "/work/arc".into(),
         database: "/var/lib/distributed-nix/runner-starts.sqlite".into(),
@@ -84,6 +88,7 @@ pub struct Service {
     runtime: Option<Runtime>,
     starts: Option<Arc<Mutex<Connection>>>,
     slots: Arc<Semaphore>,
+    listeners: Arc<Mutex<Vec<Weak<RunnerClaim>>>>,
     poisoned: Arc<AtomicBool>,
 }
 impl Service {
@@ -103,9 +108,53 @@ impl Service {
             runtime,
             starts,
             slots: Arc::new(Semaphore::new(slots)),
+            listeners: Arc::default(),
             poisoned: Arc::new(AtomicBool::new(false)),
         })
     }
+    fn reserve(
+        &self,
+        runtime: &Runtime,
+        claim: &Arc<RunnerClaim>,
+    ) -> Result<OwnedSemaphorePermit, Status> {
+        let mut listeners = self
+            .listeners
+            .lock()
+            .map_err(|_| Status::internal("runner bookkeeping poisoned"))?;
+        let available = self.slots.available_permits();
+        if available == 0 {
+            return Err(Status::resource_exhausted("builder occupied"));
+        }
+        listeners.retain(|entry| entry.strong_count() > 0);
+        if claim.max_attached != 0 {
+            let waiting = listeners
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|other| other.pool == claim.pool && !running(&runtime.cgroup, &other.id))
+                .count();
+            let attached = runtime.slots - available;
+            let score = waiting
+                .saturating_mul(runtime.slots)
+                .saturating_add(attached) as u64;
+            if score >= claim.max_attached {
+                let mut status = Status::aborted("builder already has runners");
+                status
+                    .metadata_mut()
+                    .insert(NEXT_LIMIT, score.saturating_add(1).into());
+                return Err(status);
+            }
+        }
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("builder occupied"))?;
+        if !claim.pool.is_empty() {
+            listeners.push(Arc::downgrade(claim));
+        }
+        Ok(permit)
+    }
+
     fn started(&self, id: &str) -> Result<(), Status> {
         self.starts
             .as_ref()
@@ -144,6 +193,18 @@ fn event(kind: Kind) -> RunnerEvent {
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn running(cgroup: &Path, id: &str) -> bool {
+    let Ok(pids) = fs::read_to_string(cgroup.join(format!("arc-{id}/cgroup.procs"))) else {
+        return false;
+    };
+    pids.lines()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .any(|pid| {
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|name| name.trim_end() == "Runner.Worker")
+        })
 }
 
 async fn roots(base: PathBuf, root: PathBuf, id: String) -> Result<crate::online::RootGroup> {
@@ -218,22 +279,39 @@ async fn execute(
     );
 
     let mut runner = Command::new(&runtime.program);
-    runner.args(["run", "--jitconfig", &start.jit_config]).env_clear()
-        .env("PATH", format!("/opt/distributed-nix/bin:{}", std::env::var("PATH")?))
+    runner
+        .args(["run", "--jitconfig", &start.jit_config])
+        .env_clear()
+        .env(
+            "PATH",
+            format!("/opt/distributed-nix/bin:{}", std::env::var("PATH")?),
+        )
         .env("DISTRIBUTED_NIX_REAL_NIX", &runtime.nix)
         .env("DISTRIBUTED_NIX_REAL_FAST_BUILD", &runtime.fast_build)
-        .env("HOME", work).env("RUNNER_ROOT", work)
+        .env("HOME", work)
+        .env("RUNNER_ROOT", work)
         .env("XDG_CACHE_HOME", "/work/cache")
-        .env("USER", "runner").env("LOGNAME", "runner").env("LANG", "C.UTF-8")
+        .env("IETS_CACHE_DIR", work.join("iets"))
+        .env("USER", "runner")
+        .env("LOGNAME", "runner")
+        .env("LANG", "C.UTF-8")
         .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         .env("ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE", "true")
         .env("GITHUB_ACTIONS_RUNNER_EXTRA_USER_AGENT", start.user_agent)
-        .env("CIBOX_NODE", &runtime.node).env("CIBOX_POD_UID", id)
+        .env("CIBOX_NODE", &runtime.node)
+        .env("CIBOX_POD_UID", id)
         .env("NIX_DAEMON_SOCKET_PATH", socket)
         .env("NIX_REMOTE", "daemon")
-        .env("NIX_CONFIG", "experimental-features = nix-command flakes ca-derivations\nflake-registry =\n")
-        .current_dir(work).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        .env(
+            "NIX_CONFIG",
+            "experimental-features = nix-command flakes ca-derivations\nflake-registry =\n",
+        )
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     group.attach(&mut runner, true)?;
     let mut runner = runner.spawn()?;
     let mut output = JoinSet::new();
@@ -282,35 +360,18 @@ impl RunnerPool for Service {
         }
         let mut input = request.into_inner();
         let claim = match input.message().await?.and_then(|m| m.message) {
-            Some(runner_input::Message::Claim(claim)) if valid_id(&claim.id) => claim,
+            Some(runner_input::Message::Claim(claim))
+                if valid_id(&claim.id) && (claim.pool.is_empty() || valid_id(&claim.pool)) =>
+            {
+                Arc::new(claim)
+            }
             _ => {
                 return Err(Status::invalid_argument(
                     "first message must claim a valid runner ID",
                 ));
             }
         };
-        let permit = {
-            let required = if claim.max_attached == 0 {
-                1
-            } else {
-                (runtime.slots as u64).saturating_sub(claim.max_attached) + 1
-            };
-            let required =
-                u32::try_from(required).map_err(|_| Status::internal("too many builder slots"))?;
-            // Atomically check the occupancy limit and claim a slot.
-            let mut permits = self
-                .slots
-                .clone()
-                .try_acquire_many_owned(required)
-                .map_err(|_| {
-                    if required > 1 && self.slots.available_permits() > 0 {
-                        Status::aborted("builder already has runners")
-                    } else {
-                        Status::resource_exhausted("builder occupied")
-                    }
-                })?;
-            permits.split(1).expect("at least one slot acquired")
-        };
+        let permit = self.reserve(&runtime, &claim)?;
         let (sender, receiver) = mpsc::channel(16);
         let service = self.clone();
         tokio::spawn(async move {
@@ -418,6 +479,7 @@ impl RunnerPool for Service {
                 return;
             }
             drop(roots);
+            drop(claim);
             slot.release();
             let reply = match result {
                 Ok(code) => {
@@ -487,12 +549,9 @@ mod tests {
         }
     }
 
-    async fn listen(
-        service: Service,
-    ) -> Result<(
-        String,
-        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
-    )> {
+    type Server = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
+
+    async fn listen(service: Service) -> Result<(String, Server)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?.to_string();
         let server = tokio::spawn(async move {
@@ -504,15 +563,12 @@ mod tests {
         Ok((address, server))
     }
 
-    #[tokio::test]
-    async fn spread_over_builders_and_fill_every_slot() -> Result<()> {
-        use crate::arc_client::choose;
-        let dir = tempfile::tempdir()?;
+    async fn builders(path: &Path) -> Result<(Vec<String>, Vec<Service>, Vec<Server>)> {
         let mut nodes = Vec::new();
         let mut servers = Vec::new();
         let mut services = Vec::new();
         for i in 0..3 {
-            let base = dir.path().join(i.to_string());
+            let base = path.join(i.to_string());
             fs::create_dir(&base)?;
             let mut runtime = runtime(&base);
             runtime.slots = 4;
@@ -523,10 +579,66 @@ mod tests {
             servers.push(server);
             services.push(service);
         }
+        Ok((nodes, services, servers))
+    }
+
+    #[tokio::test]
+    async fn replace_busy_listeners_in_their_own_pool() -> Result<()> {
+        use crate::arc_client::choose;
+        let dir = tempfile::tempdir()?;
+        let (nodes, _, servers) = builders(dir.path()).await?;
+        let token = "Bearer test-token".parse()?;
+        let reserve = async |id: &str, pool: &str| {
+            choose(&nodes, id, pool, &token, &mut Vec::new())
+                .await?
+                .context("no slot")
+        };
+        let other = reserve("other", "second").await?;
+        let a = reserve("a", "first").await?;
+        let b = reserve("b", "first").await?;
+        let c = reserve("c", "first").await?;
+        assert_eq!(
+            [other.0, a.0, b.0, c.0],
+            [&nodes[0], &nodes[1], &nodes[2], &nodes[0]]
+        );
+        let (ready, pid) = tokio::sync::oneshot::channel();
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::Builder::new()
+            .name("Runner.Worker".into())
+            .spawn(move || {
+                ready.send(unsafe { libc::gettid() }).unwrap();
+                let _ = stop.recv();
+            })?;
+        let group = dir.path().join("0/no-cgroups/arc-c");
+        fs::create_dir_all(&group)?;
+        fs::write(group.join("cgroup.procs"), format!("{}\n", pid.await?))?;
+        let replacement = reserve("new", "first").await?;
+        assert_eq!(replacement.0, nodes[0]);
+        drop(done);
+        worker.join().unwrap();
+        for server in servers {
+            server.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spread_over_builders_and_fill_every_slot() -> Result<()> {
+        use crate::arc_client::choose;
+        let dir = tempfile::tempdir()?;
+        let (nodes, services, servers) = builders(dir.path()).await?;
         let token = "Bearer test-token".parse()?;
         let mut slots = Vec::new();
-        let claim =
-            async |n: usize| choose(&nodes, &format!("client-{n}"), &token, &mut Vec::new()).await;
+        let claim = async |n: usize| {
+            choose(
+                &nodes,
+                &format!("client-{n}"),
+                "team",
+                &token,
+                &mut Vec::new(),
+            )
+            .await
+        };
         for i in 0..4 {
             let (a, b, c) = tokio::try_join!(claim(3 * i), claim(3 * i + 1), claim(3 * i + 2))?;
             let mut selected = Vec::new();
@@ -541,7 +653,7 @@ mod tests {
         }
         let mut waiting = Vec::new();
         assert!(
-            choose(&nodes, "queued", &token, &mut waiting)
+            choose(&nodes, "queued", "team", &token, &mut waiting)
                 .await?
                 .is_none()
         );
@@ -549,7 +661,7 @@ mod tests {
         let (released, (input, mut events)) = slots.remove(1);
         drop(input);
         assert!(events.message().await?.is_none());
-        let (node, _slot) = choose(&nodes, "queued", &token, &mut Vec::new())
+        let (node, _slot) = choose(&nodes, "queued", "team", &token, &mut Vec::new())
             .await?
             .unwrap();
         assert_eq!(node, released);
@@ -574,12 +686,12 @@ mod tests {
         let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let nodes = [healthy, stalled.local_addr()?.to_string()];
         let token = "Bearer test-token".parse()?;
-        let first = choose(&nodes, "first", &token, &mut Vec::new())
+        let first = choose(&nodes, "first", "", &token, &mut Vec::new())
             .await?
             .unwrap();
         let second = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            choose(&nodes, "second", &token, &mut Vec::new()),
+            choose(&nodes, "second", "", &token, &mut Vec::new()),
         )
         .await??
         .unwrap();
@@ -606,6 +718,7 @@ mod tests {
                         message: Some(runner_input::Message::Claim(RunnerClaim {
                             id: id.into(),
                             max_attached: 0,
+                            pool: String::new(),
                         })),
                     })
                     .unwrap();

@@ -14,9 +14,11 @@ test "$(readlink -f "$(command -v nix-fast-build)")" = "$(readlink -f "$(command
 test "$(nix --max-jobs 1 eval --raw --expr '"ok"')" = ok
 
 mkdir src
+jq -erj '.bash' /etc/distributed-nix/runtime.json >src/bash-path
 cat >src/flake.nix <<'NIX'
 {
   outputs = { self }: let
+    bash = builtins.readFile ./bash-path;
     sample = name: derivation {
       inherit name;
       system = "x86_64-linux";
@@ -24,6 +26,13 @@ cat >src/flake.nix <<'NIX'
       args = ["-ec" "echo ready > $out"];
     };
   in {
+    devShells.x86_64-linux.sample = derivation {
+      name = "arc-shell";
+      system = "x86_64-linux";
+      builder = builtins.appendContext "${bash}/bin/bash" { ${bash}.path = true; };
+      outputs = [ "out" ];
+      TEST_MARKER = "from devShell";
+    };
     checks.x86_64-linux = {
       sample = sample "arc-sample";
       other = sample "arc-other";
@@ -33,6 +42,13 @@ cat >src/flake.nix <<'NIX'
 NIX
 
 src=$(nix store add-path --name source src)
+distributed-nix develop "path:$src#sample" --command bash -ec \
+  'test "$TEST_MARKER" = "from devShell" && test "$1" = "two words"' _ 'two words'
+if distributed-nix develop "path:$src#sample" --command bash -c 'exit 42'; then
+  exit 1
+else
+  test "$?" -eq 42
+fi
 flake="path:$src#checks.x86_64-linux"
 check() {
   "$@" 2>&1 | tee log

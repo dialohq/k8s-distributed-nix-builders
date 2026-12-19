@@ -97,7 +97,7 @@ fn process_file(path: &Path, file: &str) -> Result<PathBuf> {
 fn launching(path: &Path) -> Result<bool> {
     // nix run, shell and develop can exec a long-lived command with the same PID.
     match fs::read_link(process_file(path, "exe")?) {
-        Ok(exe) => Ok(exe.file_name().is_some_and(|s| s == "nix")),
+        Ok(exe) => Ok(exe.file_name().is_some_and(|s| s == "nix" || s == "iets")),
         Err(e)
             if matches!(
                 e.kind(),
