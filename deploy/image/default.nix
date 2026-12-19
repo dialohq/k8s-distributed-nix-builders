@@ -1,6 +1,6 @@
 {pkgs, package, githubRunner ? null}: let
   nix = pkgs.nixVersions.latest;
-  ci = import ../ci-tools.nix {inherit pkgs;};
+  ci = (import ../ci-tools.nix).packages pkgs;
   runtime = with pkgs; [nix bash coreutils tini util-linux findutils gnugrep gnused gnutar gzip git gcc gnumake pkg-config cacert python3 nfs-utils iana-etc package] ++ pkgs.lib.optionals (githubRunner != null) [githubRunner pkgs.openssh pkgs.jq ci.nix-fast-build ci.iets pkgs.rsync];
   runtimeJSON = pkgs.writeText "runtime.json" (builtins.toJSON ({
     inherit runtime nix;
