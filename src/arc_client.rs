@@ -14,11 +14,13 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Status, transport::Endpoint};
 
 type Reservation = (mpsc::Sender<RunnerInput>, tonic::Streaming<RunnerEvent>);
+type Token = tonic::metadata::MetadataValue<tonic::metadata::Ascii>;
 
 async fn reserve(
     address: &str,
     id: &str,
-    token: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    token: Token,
+    max_attached: u64,
 ) -> Result<Reservation, Status> {
     let endpoint = Endpoint::from_shared(format!("http://{address}"))
         .map_err(|e| Status::invalid_argument(e.to_string()))?
@@ -34,7 +36,10 @@ async fn reserve(
     let (sender, receiver) = mpsc::channel(2);
     sender
         .try_send(RunnerInput {
-            message: Some(runner_input::Message::Claim(RunnerClaim { id: id.into() })),
+            message: Some(runner_input::Message::Claim(RunnerClaim {
+                id: id.into(),
+                max_attached,
+            })),
         })
         .map_err(|e| Status::internal(e.to_string()))?;
     let mut request = Request::new(ReceiverStream::new(receiver));
@@ -50,6 +55,64 @@ async fn reserve(
         ));
     }
     Ok((sender, response))
+}
+
+pub(crate) async fn choose<'a>(
+    nodes: &'a [String],
+    id: &str,
+    token: &Token,
+    waiting: &mut Vec<String>,
+) -> Result<Option<(&'a str, Reservation)>> {
+    let mut candidates: Vec<_> = nodes.iter().map(String::as_str).collect();
+    let mut slow = Vec::new();
+    let mut limit = if candidates.len() == 1 { 0 } else { 1 };
+    let budget = Duration::from_millis(250);
+    let started = tokio::time::Instant::now();
+    while !candidates.is_empty() {
+        let mut next = Vec::new();
+        let timeout = if limit == 0 {
+            Duration::from_secs(5)
+        } else {
+            budget
+        };
+        for address in candidates {
+            let claim = reserve(address, id, token.clone(), limit);
+            let result = match tokio::time::timeout(timeout, claim).await {
+                Ok(result) => result,
+                Err(_) if limit != 0 => {
+                    slow.push(address);
+                    continue;
+                }
+                Err(_) => Err(Status::deadline_exceeded("reservation timed out")),
+            };
+            match result {
+                Ok(slot) => return Ok(Some((address, slot))),
+                Err(status) if status.code() == tonic::Code::Aborted && limit != 0 => {
+                    next.push(address);
+                }
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unavailable
+                            | tonic::Code::ResourceExhausted
+                            | tonic::Code::Unimplemented
+                            | tonic::Code::DeadlineExceeded
+                    ) =>
+                {
+                    waiting.push(format!("{address}: {}", status.message()))
+                }
+                Err(status) => return Err(status.into()),
+            }
+        }
+        if next.len() <= 1 || started.elapsed() >= budget {
+            next.append(&mut slow);
+            limit = 0;
+        } else {
+            limit += 1;
+        }
+        candidates = next;
+    }
+    Ok(None)
 }
 
 #[derive(Deserialize)]
@@ -68,14 +131,14 @@ pub async fn run() -> Result<i32> {
     let file = std::env::var("DISTRIBUTED_NIX_ARC_CONFIG")
         .unwrap_or_else(|_| "/etc/distributed-nix/arc-client.json".into());
     let pool: Pool = serde_json::from_slice(&fs::read(file)?)?;
-    let config = Config {
+    let mut config = Config {
         nodes: pool.builders,
         index: 0,
         token_file: pool.token_file,
         pod_uid: None,
     };
     config.validate()?;
-    let token: tonic::metadata::MetadataValue<_> = format!("Bearer {}", config.token()?).parse()?;
+    let token: Token = format!("Bearer {}", config.token()?).parse()?;
     let id = std::env::var("DISTRIBUTED_NIX_POD_UID")?;
     let jit = std::env::var("ACTIONS_RUNNER_INPUT_JITCONFIG")
         .context("ARC did not supply JIT configuration")?;
@@ -86,6 +149,7 @@ pub async fn run() -> Result<i32> {
     let offset = id.bytes().fold(0usize, |hash, b| {
         hash.wrapping_mul(31).wrapping_add(b as usize)
     }) % config.nodes.len();
+    config.nodes.rotate_left(offset);
     let mut terminate = signal(SignalKind::terminate())?;
     let stopping = async {
         tokio::select! { _ = tokio::signal::ctrl_c() => (), _ = terminate.recv() => () }
@@ -95,30 +159,11 @@ pub async fn run() -> Result<i32> {
     let mut last_wait = Vec::new();
     loop {
         let mut waiting = Vec::new();
-        for i in 0..config.nodes.len() {
-            let address = &config.nodes[(offset + i) % config.nodes.len()];
-            let reservation = tokio::select! {
-                _ = &mut stopping => return Ok(143),
-                result = tokio::time::timeout(Duration::from_secs(5), reserve(address, &id, token.clone())) => {
-                    result.unwrap_or_else(|_| Err(Status::deadline_exceeded("reservation timed out")))
-                },
-            };
-            let (sender, mut response) = match reservation {
-                Ok(reservation) => reservation,
-                Err(status)
-                    if matches!(
-                        status.code(),
-                        tonic::Code::Unavailable
-                            | tonic::Code::ResourceExhausted
-                            | tonic::Code::Unimplemented
-                            | tonic::Code::DeadlineExceeded
-                    ) =>
-                {
-                    waiting.push(format!("{address}: {}", status.message()));
-                    continue;
-                }
-                Err(status) => return Err(status.into()),
-            };
+        let reservation = tokio::select! {
+            _ = &mut stopping => return Ok(143),
+            result = choose(&config.nodes, &id, &token, &mut waiting) => result?,
+        };
+        if let Some((address, (sender, mut response))) = reservation {
             sender
                 .send(RunnerInput {
                     message: Some(runner_input::Message::Start(RunnerStart {

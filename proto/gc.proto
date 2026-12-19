@@ -40,7 +40,11 @@ message StoreReply { bytes json = 1; }
 service RunnerPool {
   rpc Attach(stream RunnerInput) returns (stream RunnerEvent);
 }
-message RunnerClaim { string id = 1; }
+message RunnerClaim {
+  string id = 1;
+  // Zero allows any free slot. ABORTED means the client may retry with a higher limit.
+  uint64 max_attached = 2;
+}
 message RunnerStart { string jit_config = 1; string user_agent = 2; }
 message RunnerInput {
   oneof message { RunnerClaim claim = 1; RunnerStart start = 2; }

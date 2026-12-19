@@ -5,6 +5,13 @@ The optional ARC builder image includes the official GitHub runner,
 ARC supplies its normal JIT configuration; the client reserves one builder over
 an authenticated bidirectional gRPC stream before sending that configuration.
 `builders.runnerSlots` controls concurrent jobs per builder (default: one).
+Clients try ready builders in a rotated order, first looking for a builder
+with no attachments. If each has a listener, they raise the occupancy limit
+one slot at a time. Full or unavailable builders skip the remaining rounds.
+Slow endpoints get a second chance after responsive ones. The builder
+enforces its slot count even if several clients arrive together.
+Placement counts standby listeners as well as running jobs. GitHub assigns
+work to listeners, and each job samples current resources when it starts.
 Additional ARC pods wait for capacity. Size ARC's maximum runner count against
 `builders.replicas * builders.runnerSlots`; attachment pods do not add capacity.
 Concurrent jobs have separate workspaces, Nix daemons, root leases and cgroups,
