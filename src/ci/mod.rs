@@ -75,16 +75,16 @@ impl Config {
     }
 }
 
+fn report(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    // Multiple clients share the runner's stderr pipe.
+    let _ = std::io::stderr().write_all(format!("{message}\n").as_bytes());
+}
+
 fn executable(subcommand: &str) -> Result<String> {
     let path = env::current_exe()?;
     let path = path.to_str().context("non-UTF8 executable path")?;
     Ok(format!("{} {subcommand}", crate::util::sh(path)))
-}
-
-fn value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|a| a[0] == name)
-        .map(|a| a[1].as_str())
 }
 
 fn take(args: &mut Vec<String>, option: &str) -> Result<Option<String>> {
@@ -224,7 +224,7 @@ fn nix_command(args: &[OsString], managed: bool) -> Result<()> {
                 .stderr(Stdio::null())
                 .status()?;
             if hit.success() {
-                eprintln!("capacity {label}: local hit");
+                report(format_args!("capacity {label}: local hit"));
                 return Ok(());
             }
             let single_core = label
@@ -255,10 +255,12 @@ fn nix_command(args: &[OsString], managed: bool) -> Result<()> {
 
 fn iets(mut args: Vec<String>) -> Result<()> {
     let config = Config::from_env()?;
-    let base = take(&mut args, "--ci-base-memory")?
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or(config.eval_memory_mib);
+    let (label, base) = match take(&mut args, "--ci-group")?.as_deref() {
+        Some("selected") => ("iets-selected", config.eval_memory_mib),
+        Some("base") => ("iets-base", config.base_memory_mib),
+        Some("full") | None => ("iets", config.eval_memory_mib),
+        _ => bail!("invalid evaluation group"),
+    };
     let ceiling = take(&mut args, "--workers")?
         .map(|s| s.parse::<usize>())
         .transpose()?
@@ -266,13 +268,6 @@ fn iets(mut args: Vec<String>) -> Result<()> {
         .min(config.workers);
     take(&mut args, "--max-memory-size")?;
     ensure!(base > 0 && ceiling > 0, "invalid evaluator budget");
-    let label = if env::var_os(BASE).is_none() {
-        "iets"
-    } else if base == config.base_memory_mib {
-        "iets-base"
-    } else {
-        "iets-selected"
-    };
     let request = Request::Evaluate {
         ceiling,
         base: base
