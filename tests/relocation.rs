@@ -291,3 +291,32 @@ fn mounted_relocation_reclaims_payloads_and_recovers_crashes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn busy_relocation_releases_maintenance_for_native_clients() -> Result<()> {
+    for name in ["online-operation.lock", "online-roots.lock", "admit.lock"] {
+        let temp = tempfile::tempdir()?;
+        let worker = node(temp.path());
+        let busy = Lock::acquire(&worker.base.join(name), true)?;
+        durable(&worker.base.join("ready"), &json!({"ready":true}))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = node(temp.path());
+        let task = std::thread::spawn(move || {
+            let _ = tx.send(other.relocate(&[], &BTreeSet::new()));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(busy);
+        task.join().unwrap();
+        ensure!(result??["deferred"].is_string(), "{name}");
+        for lock in [
+            "maintenance.lock",
+            "online-operation.lock",
+            "online-roots.lock",
+            "admit.lock",
+        ] {
+            ensure!(Lock::try_exclusive(&worker.base.join(lock))?.is_some());
+        }
+        ensure!(worker.relocate(&[], &BTreeSet::new())?["relocated"] == 0);
+    }
+    Ok(())
+}
