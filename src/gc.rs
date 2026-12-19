@@ -302,6 +302,7 @@ impl Node {
                     status: Status::Committed,
                 };
                 checkpoint.begin(&j)?;
+                checkpoint.keep_covered_batches(&Admissions::open(&active)?)?;
             }
             drop(checkpoint);
             syncdir(&next)?;
@@ -375,6 +376,62 @@ mod checkpoint_tests {
         ensure!(fs::metadata(&destination)?.len() > 65536);
         crate::native::gc_delete(&node.root, &dead)?;
         ensure!(!destination.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_remembers_only_complete_admissions_across_epochs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let node = node(temp.path());
+        let active = node.base.join("admissions");
+        let mut db = Admissions::open(&active)?;
+        let mut publish = |root: &str, paths: &[&str], status| -> Result<_> {
+            let metadata = json!({
+                "narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "narSize":120,
+                "references":[]
+            });
+            let manifest = Manifest {
+                version: 1,
+                roots: vec![root.to_string()],
+                paths: paths
+                    .iter()
+                    .map(|p| (p.to_string(), metadata.clone()))
+                    .collect(),
+                realisations: BTreeMap::new(),
+            };
+            let id = manifest.id()?;
+            db.begin(&Journal {
+                manifest,
+                plan: paths.iter().map(|p| (p.to_string(), Kind::Copy)).collect(),
+                status,
+            })?;
+            Ok(id)
+        };
+        let single = publish(KEEP, &[KEEP], Status::Committed)?;
+        let both = publish(KEEP, &[KEEP, DEAD], Status::Committed)?;
+        let pending = publish(DEAD, &[DEAD], Status::Pending)?;
+        drop(db);
+        let all = BTreeSet::from([KEEP.into(), DEAD.into()]);
+        for epoch in [EPOCH, "22222222222222222222222222222222"] {
+            node.gc_checkpoint(epoch, &all)?;
+            let db = Admissions::open(&active)?;
+            let known = db.known_batches()?;
+            assert!(known.contains(&single));
+            assert!(known.contains(&both));
+            assert!(!known.contains(&pending));
+            assert_eq!(db.ids()?.len(), 1);
+            assert!(db.get(&single)?.is_none());
+        }
+        node.gc_checkpoint(
+            "33333333333333333333333333333333",
+            &BTreeSet::from([KEEP.into()]),
+        )?;
+        let known = Admissions::open(&active)?.known_batches()?;
+        assert!(known.contains(&single));
+        assert!(!known.contains(&both));
+        node.gc_checkpoint("44444444444444444444444444444444", &BTreeSet::new())?;
+        assert!(Admissions::open(&active)?.known_batches()?.is_empty());
         Ok(())
     }
 

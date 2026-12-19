@@ -22,6 +22,45 @@ use tokio::{
     task::JoinSet,
 };
 
+pub const BOOTSTRAP_PROGRESS: &str = "/run/distributed-nix-bootstrap-progress";
+const READY: &str = "/run/distributed-nix-ready";
+const MAX_STALL: Duration = Duration::from_secs(20 * 60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    Startup,
+    Readiness,
+    Liveness,
+}
+
+impl Probe {
+    pub fn check(self) -> Result<()> {
+        ensure!(
+            !Path::new(crate::runner::POISON).try_exists()?,
+            "runner cleanup failed"
+        );
+        self.check_paths(Path::new(READY), Path::new(BOOTSTRAP_PROGRESS))
+    }
+
+    fn check_paths(self, ready: &Path, progress: &Path) -> Result<()> {
+        if ready.is_file() {
+            return Ok(());
+        }
+        ensure!(self != Self::Readiness, "pod recovery incomplete");
+        match fs::metadata(progress) {
+            Ok(metadata) => ensure!(
+                metadata.modified()?.elapsed()? < MAX_STALL,
+                "bootstrap stalled"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(self == Self::Liveness, "pod recovery incomplete");
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
     Store,
@@ -376,10 +415,12 @@ async fn start(role: Role, processes: &mut Processes, nfs: &mut KernelNfs) -> Re
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
-    processes.run(
-        "resume store relocation",
-        &mut controller(&["node", "resume-relocation"])?,
-    ).await?;
+    processes
+        .run(
+            "resume store relocation",
+            &mut controller(&["node", "resume-relocation"])?,
+        )
+        .await?;
     seed(processes, ROOT).await?;
     processes
         .run(
@@ -434,7 +475,10 @@ async fn start(role: Role, processes: &mut Processes, nfs: &mut KernelNfs) -> Re
         processes.daemon("publisher", &mut controller(&["publisher"])?)?;
     } else {
         while !processes
-            .status("bootstrap metadata", &mut controller(&["bootstrap"])?)
+            .status(
+                "bootstrap metadata",
+                &mut controller(&["bootstrap", "--notify-progress"])?,
+            )
             .await?
             .success()
         {
@@ -442,9 +486,12 @@ async fn start(role: Role, processes: &mut Processes, nfs: &mut KernelNfs) -> Re
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
-    fs::write("/run/distributed-nix-ready", b"")?;
+    fs::write(READY, b"")?;
     if role == Role::Builder {
-        processes.daemon("published store relocation", &mut controller(&["node", "relocator"])?)?;
+        processes.daemon(
+            "published store relocation",
+            &mut controller(&["node", "relocator"])?,
+        )?;
     }
     Ok(())
 }
@@ -493,7 +540,7 @@ pub fn run() -> Result<()> {
             _ = term.recv() => Ok(()),
             _ = interrupt.recv() => Ok(()),
         };
-        let _ = fs::remove_file("/run/distributed-nix-ready");
+        let _ = fs::remove_file(READY);
         // Keep standard NFS helpers alive until the kernel server has stopped.
         let stopped = nfs.stop();
         processes.shutdown().await;
@@ -504,6 +551,29 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bootstrap_progress_does_not_grant_readiness() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ready = dir.path().join("ready");
+        let progress = dir.path().join("progress");
+        let check = |probe: Probe| probe.check_paths(&ready, &progress);
+        assert!(check(Probe::Startup).is_err());
+        assert!(check(Probe::Readiness).is_err());
+        check(Probe::Liveness)?;
+        fs::write(&progress, b"batch")?;
+        check(Probe::Startup)?;
+        check(Probe::Liveness)?;
+        assert!(check(Probe::Readiness).is_err());
+        File::open(&progress)?.set_modified(std::time::SystemTime::now() - MAX_STALL)?;
+        assert!(check(Probe::Startup).is_err());
+        assert!(check(Probe::Liveness).is_err());
+        fs::write(&ready, b"")?;
+        for probe in [Probe::Readiness, Probe::Startup, Probe::Liveness] {
+            check(probe)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn process_fixture() -> Result<()> {
         use std::io::{Read, Write};

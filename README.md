@@ -33,6 +33,10 @@ flowchart LR
 
 Each builder retains its own writable store, SQLite database, admission journal, and recovery state. Completed outputs are copied once to the shared collection using native Nix transfer streams over gRPC. Peers register their metadata and bind-mount shared paths into their local store view. After publication, builders reclaim matching local package directories and large files and replace them with read-only mounts of the shared copy. Live job/client roots and the runtime closure protect files still in use. Tiny standalone files and symlinks remain local, as do nondeterministic local variants that differ from the shared package. A durable relocation record finishes interrupted moves before clients can reconnect. Startup restores each distinct store path from the admission index without replaying completed publication batches or rewriting valid Nix metadata. Only interrupted admissions or missing shared metadata require journal replay. SQLite files never live on NFS. Builds execute inside the builder pod; no host Nix installation, host store mount, SSH transport, host daemon, or Kubernetes API access is required.
 
+After GC, a builder remembers the IDs of committed publications whose entire path set survived compaction. Bootstrap skips these IDs across restarts. Recovery uses the compacted journal to restore paths and native metadata. A later collection that drops any member invalidates that publication's ID.
+
+The startup probe allows 20 minutes for the first successful metadata admission or full readiness. Each successful admission resets the 20-minute liveness deadline until bootstrap finishes. Only full recovery makes a builder ready to accept new jobs.
+
 The `distributed-nix pod` Rust supervisor owns startup, readiness and child shutdown.
 Mounts use Linux syscalls; kernel NFSD uses its control filesystem; runtime seeding
 calls native Nix through the C ABI. Native operations run in isolated child processes
