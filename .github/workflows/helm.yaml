@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035
@@ -30,6 +30,7 @@ jobs:
           release_version=$(sed -n 's/^version: //p' deploy/chart/Chart.yaml)
           test "$(nix eval --raw .#packages.x86_64-linux.image.imageTag)" = "$release_version"
           test "$(nix eval --raw .#packages.x86_64-linux.arcImage.imageTag)" = "$release_version-arc"
+          echo "RELEASE_VERSION=$release_version" >> "$GITHUB_ENV"
           nix build .#image --out-link image -L
           nix build .#arcImage --out-link arc-image -L
           nix build .#deploymentTools --out-link deployment-tools
@@ -48,10 +49,16 @@ jobs:
           helm upgrade --install e2e ./deploy/chart --namespace nix-builders --create-namespace \
             --set store.resources.requests.cpu=100m --set builders.resources.requests.cpu=100m \
             --set store.resources.requests.memory=256Mi --set builders.resources.requests.memory=256Mi \
-            --set builders.image=ghcr.io/dialohq/k8s-distributed-nix-builders:0.4.9-arc \
+            --set builders.image=ghcr.io/dialohq/k8s-distributed-nix-builders:"${RELEASE_VERSION}-arc" \
             --set store.storage=10Gi --set builders.storage=10Gi \
             --set gc.intervalSeconds=86400 --wait --timeout 15m
           helm test e2e --namespace nix-builders --logs
+          expected_runner=$(nix eval --raw .#github-runner.version)
+          builder=(kubectl -n nix-builders exec e2e-nix-builder-0 --)
+          listener=$("${builder[@]}" jq -er .githubRunner /etc/distributed-nix/runtime.json)
+          actual_runner=$("${builder[@]}" env RUNNER_ROOT=/tmp/arc-version "$listener" --version)
+          echo "ARC runner $actual_runner"
+          test "$actual_runner" = "$expected_runner"
           python3 deploy/arc_smoke.py --namespace nix-builders --release e2e
           python3 deploy/e2e.py --namespace nix-builders --release e2e
       - name: Diagnose failure
@@ -70,8 +77,8 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
           printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GHCR_USER" --password-stdin
           docker load --input "$(readlink -f image)"
-          docker push ghcr.io/dialohq/k8s-distributed-nix-builders:0.4.9
+          docker push ghcr.io/dialohq/k8s-distributed-nix-builders:"$RELEASE_VERSION"
           docker load --input "$(readlink -f arc-image)"
-          docker push ghcr.io/dialohq/k8s-distributed-nix-builders:0.4.9-arc
+          docker push ghcr.io/dialohq/k8s-distributed-nix-builders:"${RELEASE_VERSION}-arc"
           helm package deploy/chart --destination /tmp
-          helm push /tmp/k8s-distributed-nix-builders-0.4.9.tgz oci://ghcr.io/dialohq/charts
+          helm push /tmp/k8s-distributed-nix-builders-"$RELEASE_VERSION".tgz oci://ghcr.io/dialohq/charts
