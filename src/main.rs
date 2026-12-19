@@ -7,6 +7,9 @@ fn main() {
     }
 }
 fn execute() -> Result<()> {
+    if let Some(result) = distributed_nix::ci::dispatch() {
+        return result;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("arc-client") {
         let code = tokio::runtime::Runtime::new()?.block_on(distributed_nix::arc_client::run())?;
@@ -39,7 +42,7 @@ fn execute() -> Result<()> {
     }
     if args.is_empty() || args[0] == "--help" {
         println!(
-            "distributed-nix: native Nix, private metadata, shared packages\n\nConfiguration: DISTRIBUTED_NIX_ONLINE_CONFIG (default /etc/distributed-nix/online-gc.json)\nCommands: serve, publisher, status, bootstrap, publish PARTICIPANT PATH..., reconcile ID, gc [--dry-run | --if-needed]\nInternal: node OP ARGS..., pivot ROOT COMMAND ARGS..."
+            "distributed-nix: native Nix, private metadata, shared packages\n\nConfiguration: DISTRIBUTED_NIX_ONLINE_CONFIG (default /etc/distributed-nix/online-gc.json)\nCommands: ci, serve, publisher, status, bootstrap, publish PARTICIPANT PATH..., reconcile ID, gc [--dry-run | --if-needed]\nInternal: node OP ARGS..., pivot ROOT COMMAND ARGS..."
         );
         return Ok(());
     }

@@ -1,7 +1,7 @@
 # ARC attachment to warm builders
 
-The optional `0.4.2-arc` builder image includes the official GitHub runner,
-`nix-fast-build`, and `rsync` on the job PATH. The ordinary image runs a thin `distributed-nix arc-client` in each ARC runner pod.
+The optional ARC builder image includes the official GitHub runner,
+`nix-fast-build`, `iets` and `rsync` on the job PATH. The ordinary image runs a thin `distributed-nix arc-client` in each ARC runner pod.
 ARC supplies its normal JIT configuration; the client reserves one builder over
 an authenticated bidirectional gRPC stream before sending that configuration.
 `builders.runnerSlots` controls concurrent jobs per builder (default: one).
@@ -48,3 +48,87 @@ The RPC token grants runner submission and pool administration. Keep it out of
 job environments. NetworkPolicy restricts access, but gRPC itself uses plaintext
 on the private pod network. A builder is a privileged trusted CI execution
 boundary, not an isolation boundary for hostile tenants.
+
+## Dynamic CI capacity
+
+The ARC listener puts the builder's Rust entry points for `nix` and
+`nix-fast-build` on the job PATH. Each job addresses its own native daemon
+through `NIX_DAEMON_SOCKET_PATH`. The administrative daemon and ordinary
+builder image retain their regular PATH.
+
+For local builds, `nix-fast-build` uses `iets eval-jobs` in single-process mode
+and streams checks into the native Nix client. The number of clients defaults
+to the available parallelism. `--max-jobs` controls that outer queue.
+`--eval-workers` is a ceiling subject to capacity and the configured worker
+limit. Custom `--nix` and `--nix-eval-jobs` commands take precedence. An
+explicit `--eval-max-memory-size` leaves the choice of evaluator to
+`nix-fast-build`. Remote invocations retain their own settings.
+
+Each check first attempts a local realisation with substitution, remote
+builders and new local builds disabled. This still creates the requested
+output links. Misses, direct `nix build`, `nix flake check`, `nix print-dev-env`
+and shell startup take a job and core allocation. `nix eval` reserves a single
+slot. Explicit Nix job or core flags pass through. The launch reservation
+ends when `nix develop`, `nix shell` or `nix run` hands off to the payload.
+
+Admission samples CPU affinity and idle ticks, available memory and full
+memory pressure. It also checks the job's cgroup v2 ancestors for CPU quotas
+and usage, memory limits, reclaimable inactive file pages and pressure.
+Other workloads, including VMs on the host, affect these measurements.
+
+- Leave one eighth of RAM free up to 5 GiB and pause at 1% full memory PSI
+  over ten seconds. Allow 2 GiB per build job. Each evaluator reserves its
+  configured base plus 256 MiB per worker, less the RSS already measured.
+- Clients share file locks under `/tmp/distributed-nix-ci-<uid>`. A new
+  reservation counts against idle CPU for its first second. The kernel
+  releases locks on exit. The next client removes stale reservations.
+- Queued clients resample, report progress every 15 seconds and time out
+  after ten minutes. Running commands retain their settings. These are
+  admission estimates. Tools can ignore `NIX_BUILD_CORES`.
+
+### Reusing evaluated checks
+
+`distributed-nix ci` runs the same build pipeline with optional plan reuse.
+Outside the ARC image, put Nix, nix-fast-build 1.4 and iets 0.4.1 on PATH.
+For a single source, start with the following command.
+
+```sh
+distributed-nix ci --flake .#checks.x86_64-linux
+```
+
+A cacheable plan requires immutable sources. Pin the source paths for the
+duration of the job and restore the plan only from trusted cache scopes.
+The checksum detects corruption and configuration changes. It does not
+authenticate the creator of a plan.
+
+```sh
+distributed-nix ci --config checks.json --plan "$work/ci-plan.json" \
+  --flake "path:$full#checks.x86_64-linux" \
+  --base-flake "path:$base#checks.x86_64-linux"
+```
+
+In this example, the full tree supplies `app`, while the remaining checks
+use a tree that excludes files read only by `app`.
+
+```json
+{
+  "workers": 6,
+  "evalMemoryMiB": 3584,
+  "baseMemoryMiB": 6656,
+  "selectedChecks": ["app"],
+  "requiredChecks": ["tests"],
+  "singleCoreChecks": ["app"]
+}
+```
+
+Omit both `--base-flake` and `selectedChecks` for one tree. Check names are
+top-level attributes. Every selected or required check must exist. One-core
+checks can run up to four jobs. Defaults are six workers and 8704 MiB per
+evaluation group. The optional JSON environment variable
+`DISTRIBUTED_NIX_CI_CONFIG` sets defaults for local invocations without a file.
+Size memory budgets from observed peak RSS.
+
+Restored derivations are rooted before use. Missing paths are re-evaluated.
+A full-tree change discards the selected checks. A base change, invalid plan
+or incompatible policy requires fresh evaluation. Every check still reaches
+Nix. Only a successful evaluation can replace the plan.
