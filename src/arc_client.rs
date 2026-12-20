@@ -74,6 +74,33 @@ fn preference(hint: &RunnerCapacity) -> (u64, Reverse<u64>, u32) {
     (ci_score(hint), Reverse(hint.attached), hint.idle)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Placement {
+    Ci,
+    AvoidCi,
+}
+
+impl Placement {
+    fn parse(value: &str) -> Result<Option<Self>> {
+        match value {
+            "spread" => Ok(None),
+            "ci" => Ok(Some(Self::Ci)),
+            "avoid-ci" => Ok(Some(Self::AvoidCi)),
+            _ => anyhow::bail!("DISTRIBUTED_NIX_RUNNER_PLACEMENT must be spread, ci or avoid-ci"),
+        }
+    }
+
+    fn rank(self, options: &mut [(&str, RunnerCapacity)]) {
+        options.sort_by_key(|(_, hint)| Reverse(preference(hint)));
+        if self == Self::AvoidCi
+            && let Some((_, others)) = options.split_first_mut()
+        {
+            others.sort_by_key(|(_, hint)| (Reverse(hint.idle), hint.attached));
+            options.rotate_left(1);
+        }
+    }
+}
+
 async fn sample_ci<'a>(
     nodes: &'a [String],
     token: &Token,
@@ -99,6 +126,7 @@ async fn sample_ci<'a>(
 
 pub(crate) async fn reserve_preferred<'a>(
     mut sample: impl AsyncFnMut() -> Vec<(&'a str, RunnerCapacity)>,
+    placement: Placement,
     id: &str,
     pool: &str,
     token: &Token,
@@ -107,11 +135,16 @@ pub(crate) async fn reserve_preferred<'a>(
     let mut resample = true;
     'measure: loop {
         let mut options = sample().await;
-        options.sort_by_key(|(_, hint)| Reverse(preference(hint)));
+        placement.rank(&mut options);
+        let count = options.len();
         let deadline = tokio::time::Instant::now() + budget;
         let mut standby = None;
-        for (address, hint) in options {
-            if standby.is_some_and(|score| score > ci_score(&hint)) {
+        for (index, (address, hint)) in options.into_iter().enumerate() {
+            let priority = match placement {
+                Placement::Ci => ci_score(&hint),
+                Placement::AvoidCi => u64::from(index + 1 < count),
+            };
+            if standby.is_some_and(|score| score > priority) {
                 resample = false;
                 eprintln!("Rechecking CI capacity after a standby conflict");
                 tokio::time::sleep(STANDBY_RECHECK).await;
@@ -126,14 +159,18 @@ pub(crate) async fn reserve_preferred<'a>(
             );
             match tokio::time::timeout_at(deadline, claim).await {
                 Ok(Ok(slot)) => {
+                    let label = match placement {
+                        Placement::Ci => "CI",
+                        Placement::AvoidCi => "Avoid-CI",
+                    };
                     eprintln!(
-                        "CI placement: {} idle CPUs, {} evaluation workers, concurrent build: {}",
+                        "{label} placement: {} idle CPUs, {} evaluation workers, concurrent build: {}",
                         hint.idle, hint.workers, hint.concurrent_build
                     );
                     return Some((address, slot));
                 }
                 Ok(Err(status)) if resample && is_standby(&status) => {
-                    standby = Some(ci_score(&hint));
+                    standby = Some(priority);
                 }
                 _ => {}
             }
@@ -247,8 +284,12 @@ pub async fn run() -> Result<i32> {
     config.validate()?;
     let token: Token = format!("Bearer {}", config.token()?).parse()?;
     let id = std::env::var("DISTRIBUTED_NIX_POD_UID")?;
-    let scale_set = std::env::var("DISTRIBUTED_NIX_RUNNER_POOL").unwrap_or_default();
-    let prefer = std::env::var("DISTRIBUTED_NIX_RUNNER_PREFER_CI").as_deref() == Ok("true");
+    let pool = std::env::var("DISTRIBUTED_NIX_RUNNER_POOL").unwrap_or_default();
+    let placement = match std::env::var("DISTRIBUTED_NIX_RUNNER_PLACEMENT") {
+        Ok(value) => Placement::parse(&value)?,
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.into()),
+    };
     let jit = std::env::var("ACTIONS_RUNNER_INPUT_JITCONFIG")
         .context("ARC did not supply JIT configuration")?;
     let agent = std::env::var("GITHUB_ACTIONS_RUNNER_EXTRA_USER_AGENT").unwrap_or_default();
@@ -269,15 +310,16 @@ pub async fn run() -> Result<i32> {
     loop {
         let mut waiting = Vec::new();
         let find = async {
-            if prefer && config.nodes.len() > 1 {
+            if let Some(placement) = placement.filter(|_| config.nodes.len() > 1) {
                 let budget = Duration::from_millis(350);
                 let probe = || sample_ci(&config.nodes, &token, budget);
-                if let Some(slot) = reserve_preferred(probe, &id, &scale_set, &token, budget).await
+                if let Some(slot) =
+                    reserve_preferred(probe, placement, &id, &pool, &token, budget).await
                 {
                     return Ok(Some(slot));
                 }
             }
-            choose(&config.nodes, &id, &scale_set, &token, &mut waiting).await
+            choose(&config.nodes, &id, &pool, &token, &mut waiting).await
         };
         let reservation = tokio::select! {
             _ = &mut stopping => return Ok(143),
@@ -317,6 +359,46 @@ pub async fn run() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_is_explicit() {
+        assert_eq!(Placement::parse("spread").unwrap(), None);
+        assert_eq!(Placement::parse("ci").unwrap(), Some(Placement::Ci));
+        assert_eq!(
+            Placement::parse("avoid-ci").unwrap(),
+            Some(Placement::AvoidCi)
+        );
+        assert!(Placement::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn avoid_ci_moves_only_the_preferred_builder_to_the_end() {
+        let hint = |idle, workers, concurrent_build| RunnerCapacity {
+            idle,
+            workers,
+            concurrent_build,
+            attached: 0,
+        };
+        let mut options = [
+            ("small", hint(2, 2, true)),
+            ("busy", hint(4, 4, true)),
+            ("large", hint(8, 6, true)),
+            ("limited-memory", hint(9, 6, false)),
+        ];
+        Placement::AvoidCi.rank(&mut options);
+        assert_eq!(
+            options.each_ref().map(|x| x.0),
+            ["limited-memory", "busy", "small", "large"]
+        );
+        Placement::Ci.rank(&mut options);
+        assert_eq!(
+            options.each_ref().map(|x| x.0),
+            ["large", "busy", "limited-memory", "small"]
+        );
+        Placement::AvoidCi.rank(&mut options[..1]);
+        assert_eq!(options[0].0, "large");
+        Placement::AvoidCi.rank(&mut []);
+    }
 
     #[test]
     fn prefers_parallel_work_but_accounts_for_busy_cpus_and_attachments() {
