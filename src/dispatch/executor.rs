@@ -3,7 +3,7 @@ use crate::{job_cgroup::Group, online::RootGroup, util::Lock};
 use build_event::Kind;
 use std::{
     collections::BTreeMap,
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{Mutex, Weak},
 };
 use tokio::{
@@ -281,7 +281,7 @@ impl Work {
                 )
             } else {
                 let Some(status) = result? else { return Ok(()) };
-                status
+                worker_result(&job.drv, status)
             }
         } else {
             event(Kind::Built, [])
@@ -298,7 +298,7 @@ impl Work {
         node: &Node,
         id: &str,
         request: &[u8],
-    ) -> Result<BuildEvent> {
+    ) -> Result<ExitStatus> {
         let mut command = Command::new(std::env::current_exe()?);
         command
             .arg("native-realise")
@@ -325,23 +325,39 @@ impl Work {
             }
             let _ = self.log.send(chunk[..n].to_vec());
         }
-        let status = child.wait().await?;
-        Ok(if status.success() {
-            event(Kind::Built, [])
-        } else if status.code() == Some(100) {
-            event(Kind::Failed, b"remote derivation failed\n")
-        } else {
-            event(
-                Kind::Interrupted,
-                format!("build process interrupted ({status})\n"),
-            )
-        })
+        Ok(child.wait().await?)
+    }
+}
+
+fn worker_result(drv: &str, status: ExitStatus) -> BuildEvent {
+    if status.success() {
+        event(Kind::Built, [])
+    } else if status.code() == Some(100) {
+        event(Kind::Failed, b"remote derivation failed\n")
+    } else {
+        eprintln!("remote derivation {drv} interrupted ({status})");
+        event(
+            Kind::Interrupted,
+            format!("build process interrupted ({status})\n"),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguish_a_crash_from_a_derivation_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        let result = |raw| worker_result("test.drv", ExitStatus::from_raw(raw));
+        assert_eq!(result(0).kind, Kind::Built as i32);
+        assert_eq!(result(100 << 8).kind, Kind::Failed as i32);
+        let crashed = result(libc::SIGBUS);
+        assert_eq!(crashed.kind, Kind::Interrupted as i32);
+        assert!(String::from_utf8_lossy(&crashed.data).contains("signal"));
+    }
+
     #[tokio::test]
     async fn simultaneous_requests_share_one_worker_until_last_subscriber_leaves() -> Result<()> {
         let jobs = Jobs::default();
