@@ -50,8 +50,7 @@ void pinClientPaths(const std::vector<std::string> & paths)
 }
 
 // Nix still owns the wire protocol, evaluator-facing API, build engine and SQL.
-// Every registration (build, source import, copy, substitution) gets an outbox
-// record BEFORE the native transaction. Invalid records are harmless and retryable.
+// Queue new metadata before the native transaction so a crash cannot lose it.
 class SharedLocalStore : public nix::LocalStore {
 public:
     explicit SharedLocalStore(nix::ref<const nix::LocalStoreConfig> config)
@@ -100,7 +99,10 @@ public:
         for (const auto & [id, path] : info.dependentRealisations) pins.push_back(printStorePath(path));
         pinClientPaths(pins);
         auto old = queryRealisation(info.id);
-        runtime(4, nlohmann::json(old ? nix::Realisation{*old, info.id} : info));
+        // Nix's UnkeyedRealisation equality only compares the output path.
+        if (!old || old->outPath != info.outPath || old->signatures != info.signatures
+            || old->dependentRealisations != info.dependentRealisations)
+            runtime(4, nlohmann::json(old ? nix::Realisation{*old, info.id} : info));
         nix::LocalStore::registerDrvOutput(info);
     }
 

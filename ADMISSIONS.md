@@ -12,6 +12,12 @@ sorts their dependencies before sending data. Admission checks every record
 for conflicts. Only new paths and changes to signatures or trust flags
 require path registration. Nix validates realisations in dependency order.
 
+The Nix daemon pins the output and its dependencies on every registration.
+Registering an identical realisation leaves the publication queue alone.
+New records and changes to signatures or dependencies still enter the
+durable queue before the native transaction. Existing pending entries
+keep their roots until the publisher handles them.
+
 The pinned Nix 2.33.6 store library allows duplicate entries in
 `RealisationsRefs`. Its registration routine inserts a dependency row
 on each replay, even when both ends already exist. The builder links
