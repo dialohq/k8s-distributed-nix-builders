@@ -10,6 +10,7 @@ use serde::Deserialize;
 use std::{
     fs::{self, File, OpenOptions},
     os::fd::AsRawFd,
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -24,6 +25,7 @@ use tokio::{
 
 pub const BOOTSTRAP_PROGRESS: &str = "/run/distributed-nix-bootstrap-progress";
 const READY: &str = "/run/distributed-nix-ready";
+const BUILDS: &str = "/run/distributed-nix-builds";
 const MAX_STALL: Duration = Duration::from_secs(20 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -440,6 +442,15 @@ async fn start(role: Role, processes: &mut Processes, nfs: &mut KernelNfs) -> Re
         None,
         libc::MS_BIND,
     )?;
+    if role == Role::Builder && crate::linux::mountpoint(Path::new(BUILDS))? {
+        fs::set_permissions(BUILDS, fs::Permissions::from_mode(0o755))?;
+        mount(
+            BUILDS,
+            &format!("{ROOT}/nix/var/nix/builds"),
+            None,
+            libc::MS_BIND,
+        )?;
+    }
     mount(
         &format!("{ROOT}/nix/var/nix"),
         "/nix/var/nix",
@@ -498,6 +509,11 @@ async fn start(role: Role, processes: &mut Processes, nfs: &mut KernelNfs) -> Re
 
 pub fn run() -> Result<()> {
     let role = Role::parse(&std::env::var("DISTRIBUTED_NIX_ROLE")?)?;
+    let drain = Duration::from_secs(
+        std::env::var("DISTRIBUTED_NIX_RUNNER_DRAIN_SECONDS")
+            .unwrap_or_else(|_| "0".into())
+            .parse()?,
+    );
     fs::create_dir_all("/data")?;
     let _owner = claim(Path::new("/data/instance.lock"))?;
     // Set before starting any threads; children read this configuration as well.
@@ -540,7 +556,15 @@ pub fn run() -> Result<()> {
             _ = term.recv() => Ok(()),
             _ = interrupt.recv() => Ok(()),
         };
-        let _ = fs::remove_file(READY);
+        let ready = fs::remove_file(READY).is_ok();
+        let result = if ready && result.is_ok() && role == Role::Builder {
+            tokio::select! {
+                result = crate::runner::drain(drain) => result,
+                error = failure.recv() => Err(error.unwrap_or_else(|| anyhow::anyhow!("process supervisor closed"))),
+            }
+        } else {
+            result
+        };
         // Keep standard NFS helpers alive until the kernel server has stopped.
         let stopped = nfs.stop();
         processes.shutdown().await;

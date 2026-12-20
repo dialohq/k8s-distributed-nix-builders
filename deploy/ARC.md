@@ -23,6 +23,15 @@ where to place the extra listener. Missing process information only affects
 the preference. GitHub assigns work to listeners, and each job samples
 resources when it starts.
 
+Set `builders.drainSeconds` to give active GitHub jobs time to finish during
+a controlled builder shutdown. This adds that many seconds to Kubernetes'
+60-second termination grace period. Zero disables draining. A terminating
+builder refuses new attachments and waits for observed workers and their
+cleanup, up to the configured deadline. Idle listeners alone require only
+two quiet seconds. Drain applies to builders already running this version.
+An assignment still in transit, a client disconnect, a node failure or a
+forced shutdown can still interrupt a job.
+
 Additional ARC pods wait for capacity. Size ARC's maximum runner count against
 `builders.replicas * builders.runnerSlots`; attachment pods do not add capacity.
 Concurrent jobs have separate workspaces, Nix daemons, root leases and cgroups,
