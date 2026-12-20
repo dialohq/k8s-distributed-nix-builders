@@ -8,7 +8,12 @@ The chart defaults to collection below 25% free space, aiming for 30% free.
 `gc.maxStoreBytes` and `gc.targetStoreBytes` optionally bound the origin's
 filesystem usage (both zero disables the absolute budget). For a 100 GiB
 trigger and 80 GiB target, set them to `107374182400` and `85899345920`.
-Collection starts at either the size limit or free-space threshold. It selects
+Each filesystem must reach its own trigger before its target contributes to
+the requested bytes. The coordinator measures pressure again after the first
+mark, before announcing any retirement. An interrupted epoch always resumes.
+Worker snapshots and sweeps run concurrently. All workers must acknowledge
+their sweeps before the origin can delete any shared files.
+Collection selects
 least recently used, unrooted closures first. Completed clients' root timestamps
 record use in `cache-usage.sqlite` before their roots are removed. This adds no
 writes to the native lookup path and no permanent pins. Registration time is the
@@ -16,7 +21,9 @@ fallback for paths without recorded use. Dependencies inherit the newest use of
 their referrers, including use on another builder. Entries for missing paths are
 removed during snapshots. These are client-use hints, not filesystem access times.
 Roots always win over a budget.
-NAR sizes estimate space reclaimed; sparse files, hard links, metadata and
+Workers count shared mounts as zero local payload bytes. Their references
+still participate in the graph. NAR sizes estimate space reclaimed. Sparse
+files, hard links, metadata and
 concurrent builds can make actual usage differ. Subsequent checks measure the
 filesystem again. A manual `gc` still collects all eligible garbage.
 

@@ -41,6 +41,32 @@ fn missing_node_and_malformed_or_self_conflicting_plan_fail_closed() {
 }
 
 #[test]
+fn worker_pressure_skips_shared_mounts_but_origin_pressure_can_reclaim_them() {
+    use distributed_nix::gc::{PathMetadata, oldest_first};
+    let mut origin = snapshot(&[3], &[(1, &[]), (2, &[]), (3, &[4]), (4, &[])]);
+    for i in 1..=4 {
+        origin.metadata.insert(
+            path(i),
+            PathMetadata {
+                nar_size: 10,
+                registered_at: u64::from(i),
+            },
+        );
+    }
+    let mut worker = origin.clone();
+    worker.metadata.get_mut(&path(1)).unwrap().nar_size = 0;
+    let snapshots = [worker, origin];
+    let all = plan(&"a".repeat(32), &snapshots).unwrap();
+    let selected = oldest_first(all.clone(), &snapshots, &[50, 0]).unwrap();
+    assert_eq!(selected.origin, BTreeSet::from([path(2)]));
+    assert_eq!(selected.workers[0], selected.origin);
+    assert_eq!(selected.keep, BTreeSet::from([path(1), path(3), path(4)]));
+    let selected = oldest_first(all, &snapshots, &[0, 10]).unwrap();
+    assert_eq!(selected.origin, BTreeSet::from([path(1)]));
+    assert_eq!(selected.workers[0], selected.origin);
+}
+
+#[test]
 fn oldest_first_selection_preserves_newer_closures_and_live_paths() {
     use distributed_nix::gc::{PathMetadata, oldest_first};
     let mut s = snapshot(&[1], &[(1, &[2]), (2, &[]), (3, &[4]), (4, &[]), (5, &[])]);

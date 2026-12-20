@@ -1,11 +1,12 @@
 [package]
 name = "distributed-nix"
-version = "0.4.13"
+version = "0.4.14"
 edition = "2024"
 rust-version = "1.85"
 
 [dependencies]
 anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 libc = "0.2"
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }

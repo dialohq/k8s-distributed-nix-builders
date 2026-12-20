@@ -18,6 +18,7 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathMetadata {
+    /// NAR bytes charged to this filesystem. Shared mounts cost zero on a worker.
     pub nar_size: u64,
     pub registered_at: u64,
 }
@@ -31,6 +32,18 @@ pub struct Snapshot {
     pub metadata: BTreeMap<String, PathMetadata>,
     #[serde(default)]
     pub last_used: BTreeMap<String, u64>,
+}
+
+impl Snapshot {
+    pub(crate) fn discount_mounts(&mut self, paths: &BTreeMap<String, Kind>) {
+        for (path, kind) in paths {
+            if matches!(kind, Kind::MountDir | Kind::MountFile) {
+                if let Some(info) = self.metadata.get_mut(path) {
+                    info.nar_size = 0;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -176,11 +189,13 @@ pub fn oldest_first(mut all: Plan, snapshots: &[Snapshot], wanted: &[u64]) -> Re
         if remaining.iter().all(|size| *size == 0) {
             break;
         }
-        if !snapshots
-            .iter()
-            .zip(&remaining)
-            .any(|(snapshot, bytes)| *bytes > 0 && snapshot.graph.contains_key(path))
-        {
+        if !snapshots.iter().zip(&remaining).any(|(snapshot, bytes)| {
+            *bytes > 0
+                && snapshot
+                    .metadata
+                    .get(path)
+                    .is_some_and(|info| info.nar_size > 0)
+        }) {
             continue;
         }
         let mut pending = vec![path.clone()];
@@ -545,7 +560,6 @@ impl Policy {
     pub fn goals(&self, reports: &[Value]) -> Result<(bool, Vec<u64>)> {
         self.validate()?;
         ensure!(!reports.is_empty(), "missing filesystem usage");
-        let mut pressure = false;
         let mut wanted = Vec::new();
         for (index, report) in reports.iter().enumerate() {
             let total = u128::from(report["blocks"].as_u64().context("total blocks")?);
@@ -565,12 +579,12 @@ impl Policy {
                 "invalid free block count"
             );
             let used = (total - free) * block_size;
-            pressure |= available * 100 < total * u128::from(self.min_free_percent);
-            let mut goal = (total * u128::from(self.target_free_percent) / 100)
-                .saturating_sub(available)
-                * block_size;
-            if index == 0 && self.max_store_bytes > 0 {
-                pressure |= used > u128::from(self.max_store_bytes);
+            let mut goal = 0;
+            if available * 100 < total * u128::from(self.min_free_percent) {
+                let target = (total * u128::from(self.target_free_percent)).div_ceil(100);
+                goal = target.saturating_sub(available) * block_size;
+            }
+            if index == 0 && self.max_store_bytes > 0 && used > u128::from(self.max_store_bytes) {
                 goal = goal.max(used.saturating_sub(u128::from(self.target_store_bytes)));
             }
             wanted.push(goal.try_into()?);
@@ -578,7 +592,7 @@ impl Policy {
         // The origin and node zero's worker share a filesystem.
         wanted.push(wanted[0]);
         wanted[0] = 0;
-        Ok((pressure, wanted))
+        Ok((wanted.iter().any(|&bytes| bytes > 0), wanted))
     }
 }
 
@@ -586,6 +600,37 @@ impl Policy {
 mod policy_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn charge_copies_and_keep_mount_metadata_for_graph_validation() {
+        let paths = BTreeMap::from([
+            ("dir".to_owned(), Kind::MountDir),
+            ("file".to_owned(), Kind::MountFile),
+            ("copy".to_owned(), Kind::Copy),
+            ("local".to_owned(), Kind::Local),
+        ]);
+        let mut snapshot = Snapshot::default();
+        for path in paths.keys() {
+            snapshot.metadata.insert(
+                path.clone(),
+                PathMetadata {
+                    nar_size: 100,
+                    registered_at: 20,
+                },
+            );
+        }
+        snapshot.discount_mounts(&paths);
+        assert_eq!(snapshot.metadata["dir"].nar_size, 0);
+        assert_eq!(snapshot.metadata["file"].nar_size, 0);
+        assert_eq!(snapshot.metadata["copy"].nar_size, 100);
+        assert_eq!(snapshot.metadata["local"].nar_size, 100);
+        assert!(
+            snapshot
+                .metadata
+                .values()
+                .all(|info| info.registered_at == 20)
+        );
+    }
+
     #[test]
     fn size_budget_and_watermarks_are_independent_and_validated() -> Result<()> {
         let mut policy = Policy {
@@ -603,8 +648,22 @@ mod policy_tests {
         assert!(!policy.goals(&[usage(610), usage(600)])?.0);
         assert_eq!(
             policy.goals(&[usage(610), usage(170)])?,
-            (true, vec![0, 40, 10])
+            (true, vec![0, 40, 0])
         );
+        assert_eq!(
+            policy.goals(&[usage(590), usage(190)])?,
+            (true, vec![0, 0, 30])
+        );
+        assert_eq!(
+            policy.goals(&[usage(590), usage(170)])?,
+            (true, vec![0, 40, 30])
+        );
+        assert_eq!(
+            policy.goals(&[usage(600), usage(175)])?,
+            (false, vec![0, 0, 0])
+        );
+        let tiny = json!({"blocks":3, "available":0, "free":0, "block_size":4096});
+        assert_eq!(policy.goals(&[usage(600), tiny])?, (true, vec![0, 4096, 0]));
         let reserved = json!({"blocks":700,"available":570,"free":620,"block_size":1});
         assert!(
             !policy.goals(&[reserved])?.0,
