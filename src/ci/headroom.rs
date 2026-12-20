@@ -60,15 +60,27 @@ pub(crate) fn number(text: &str, name: &str) -> Result<u64> {
         .map_err(Into::into)
 }
 
-fn pressure(text: &str, prefix: &str) -> Result<f64> {
+fn full_pressure(text: &str) -> Result<f64> {
     let value: f64 = text
         .lines()
-        .find_map(|line| line.strip_prefix(prefix))
+        .find_map(|line| line.strip_prefix("full avg10="))
         .and_then(|line| line.split_whitespace().next())
         .context("missing memory PSI")?
         .parse()?;
     ensure!(value.is_finite() && value >= 0.0, "invalid memory PSI");
     Ok(value)
+}
+
+fn stalled_micros(text: &str) -> Result<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("some "))
+        .and_then(|line| {
+            line.split_whitespace()
+                .find_map(|s| s.strip_prefix("total="))
+        })
+        .context("missing memory stall counter")?
+        .parse()
+        .map_err(Into::into)
 }
 
 fn ticks(text: &str, mask: &libc::cpu_set_t) -> Result<(u64, u64)> {
@@ -108,6 +120,7 @@ fn quota(value: &str) -> Result<Option<f64>> {
 struct Limits {
     path: PathBuf,
     cpu: Option<(f64, u64)>,
+    pool_stalls: Option<u64>,
 }
 
 impl Limits {
@@ -121,9 +134,18 @@ impl Limits {
             None => None,
             Some(limit) => Some((limit, Self::usage(path)?)),
         };
+        let pool_stalls = if path.ends_with(crate::job_cgroup::JOBS) {
+            read_optional(&path.join("memory.pressure"))?
+                .as_deref()
+                .map(stalled_micros)
+                .transpose()?
+        } else {
+            None
+        };
         Ok(Self {
             path: path.to_owned(),
             cpu,
+            pool_stalls,
         })
     }
 
@@ -140,8 +162,15 @@ impl Limits {
         }
         // Reservations cover the whole pool. A borrower's current share cannot
         // determine whether the next reservation fits.
-        let pool = self.path.ends_with(crate::job_cgroup::JOBS);
-        if !pool && let Some(limit) = memory_limit(&self.path)? {
+        if self.path.ends_with(crate::job_cgroup::JOBS) {
+            if let Some(before) = self.pool_stalls {
+                let now = stalled_micros(&fs::read_to_string(self.path.join("memory.pressure"))?)?;
+                let stalled = now.saturating_sub(before) as f64 / elapsed.as_micros().max(1) as f64;
+                room.pressure = room.pressure.max(100.0 * stalled.min(1.0));
+            }
+            return Ok(());
+        }
+        if let Some(limit) = memory_limit(&self.path)? {
             let current: u64 = fs::read_to_string(self.path.join("memory.current"))?
                 .trim()
                 .parse()?;
@@ -156,8 +185,7 @@ impl Limits {
             );
         }
         if let Some(psi) = read_optional(&self.path.join("memory.pressure"))? {
-            let prefix = if pool { "some avg10=" } else { "full avg10=" };
-            room.pressure = room.pressure.max(pressure(&psi, prefix)?);
+            room.pressure = room.pressure.max(full_pressure(&psi)?);
         }
         Ok(())
     }
@@ -222,7 +250,7 @@ fn measure(ceiling: Option<usize>, first_ms: u64) -> Result<Room> {
     let (total, available) = host_memory()?;
     room.memory = available.saturating_sub(reserve(total));
     if let Some(psi) = read_optional(Path::new("/proc/pressure/memory"))? {
-        room.pressure = pressure(&psi, "full avg10=")?;
+        room.pressure = full_pressure(&psi)?;
     }
     for limit in limits {
         limit.apply(&mut room, start.elapsed())?;
@@ -293,23 +321,37 @@ mod tests {
         fs::create_dir_all(&leaf)?;
         fs::write(leaf.join("memory.high"), GIB.to_string())?;
         fs::write(pool.join("memory.max"), (12 * GIB).to_string())?;
-        fs::write(
-            pool.join("memory.pressure"),
-            "some avg10=2.3\nfull avg10=0.0",
-        )?;
+        let counter = pool.join("memory.pressure");
         for path in [service, leaf] {
+            fs::write(
+                &counter,
+                "some avg10=0.0 total=2000\nfull avg10=0.0 total=0",
+            )?;
             let relative = path.strip_prefix(dir.path())?;
             let limits = hierarchy(dir.path(), &format!("0::/{}", relative.display()))?;
+            fs::write(
+                &counter,
+                "some avg10=0.0 total=4000\nfull avg10=0.0 total=0",
+            )?;
             let mut room = Room {
                 cpus: 12,
                 idle: 5,
                 memory: 11 * GIB,
                 pressure: 0.0,
             };
-            for limit in limits {
-                limit.apply(&mut room, Duration::from_secs(1))?;
+            for limit in &limits {
+                limit.apply(&mut room, Duration::from_millis(100))?;
             }
-            assert_eq!((room.memory, room.pressure), (11 * GIB, 2.3));
+            assert_eq!((room.memory, room.pressure), (11 * GIB, 2.0));
+            fs::write(
+                &counter,
+                "some avg10=20.0 total=4000\nfull avg10=0.0 total=0",
+            )?;
+            room.pressure = 0.0;
+            for limit in hierarchy(dir.path(), &format!("0::/{}", relative.display()))? {
+                limit.apply(&mut room, Duration::from_millis(25))?;
+            }
+            assert_eq!(room.pressure, 0.0);
         }
         Ok(())
     }
