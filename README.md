@@ -9,7 +9,7 @@ nodes meet the [kernel and storage requirements](#requirements-and-current-bound
 
 ```sh
 helm upgrade --install nix-builders \
-  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.16 \
+  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.17 \
   --namespace nix-builders --create-namespace \
   --set store.storageClass=YOUR_BLOCK_STORAGE_CLASS \
   --set builders.storageClass=YOUR_BLOCK_STORAGE_CLASS
@@ -26,7 +26,8 @@ The chart creates one store StatefulSet, a three-member warm builder StatefulSet
 ```mermaid
 flowchart LR
   A[Native Nix clients] --> B[Builder pods: native daemon + private SQLite PVC]
-  B -->|Authenticated gRPC: publication and GC| S[Store pod: coordinator + kernel NFS]
+  B -->|gRPC: placement, publication and GC| S[Store pod: coordinator + kernel NFS]
+  B -->|One build per active derivation and peer transfers| B
   B -->|Read-only NFS| P[Shared package collection PVC]
   S --> P
 ```
@@ -46,6 +47,37 @@ processes as PID 1. There is no shell entrypoint.
 
 The store pod serves NFSv4 using Linux kernel NFSD in its own network namespace and coordinates online GC. Standard `nfs-utils` helpers handle export authorization and persistent client recovery; file I/O runs in the kernel. Client recovery state lives on the store PVC. No userspace NFS server or alternative backend is included. It never deletes shared files before every configured participant acknowledges safe retirement. Kubernetes Service DNS supplies stable addresses. PVCs survive pod replacement and Helm uninstall. See [ONLINE_GC.md](ONLINE_GC.md), [ADMISSIONS.md](ADMISSIONS.md), and the [concurrency audit](RACES.md).
 
+## Scheduling builds
+
+The daemon uses a Nix 2.33.6 build hook on pools with at least two builders.
+This works with ordinary Nix clients, including the ARC image. Nix evaluates
+the graph, substitutes paths and resolves inputs. Local cache hits make no
+scheduling requests. Each eligible miss is a separate scheduling decision.
+The store pod keeps a short-lived assignment per derivation. An active build
+can have several subscribers, including clients on different builders.
+
+The scheduler checks for registered outputs on peers before spending a CPU
+slot. It favors the local worker when it has room. Otherwise it checks idle
+cores, free memory, cgroup limits and memory pressure across ready peers.
+The selected builder rechecks capacity and reserves it before starting work.
+Transfers use authenticated, export-only Nix endpoints to copy missing inputs
+and return results. A successful build requires valid outputs on the caller.
+Publication and relocation continue independently.
+
+Use `--builders ''` to stay local. For a remote-only request use
+`--max-jobs 0` with the hook enabled. Nix retries busy slots and output
+locks at one-second intervals. Builtins, impure builds, unknown output paths,
+foreign systems and required features stay with native Nix. The image
+uses the configured pool as the remote backend. The hook does not parse a
+custom machine list.
+
+Before acceptance, an unavailable coordinator leaves the job with Nix.
+After acceptance, each caller has its own timeout and cancellation scope.
+The last subscriber leaving cancels the worker cgroup. An interrupted worker
+can be replaced once if a separate ready peer can take over. A derivation
+failure is returned directly. Assignments are in memory. A partition or
+coordinator restart can cause duplicate work.
+
 ## Requirements and current boundaries
 
 - Linux x86-64 nodes with kernel NFS client and server support (`nfs` and `nfsd` modules loaded; Linux 5.8 or newer), privileged pods, and mount namespace support. This is ordinary Kubernetes, but not compatible with a restricted Pod Security policy.
@@ -55,7 +87,8 @@ The store pod serves NFSv4 using Linux kernel NFSD in its own network namespace 
 - Pool membership is chosen at installation and recorded on each PVC. Resizing an existing pool is deliberately rejected until a retirement protocol exists. Missing participants prevent GC. Do not force-delete a pod whose old process may still be running.
 - Roots acquired through a builder remain pinned for that pod's lifetime. Replacing the pod retires those pins after surviving leases close, while keeping its database and cache. This is conservative, not per-job reclamation.
 - A single store pod is a storage availability dependency. Pod replacement recovers its PVC; this is not a highly available NFS service.
-- Nix is pinned to **2.33.6** because the C++ integration is version-sensitive. The optional ARC image and authenticated runner attachment are described in [deploy/ARC.md](deploy/ARC.md). ARC clients reserve one slot per warm builder; increasing ARC runner counts does not resize pool membership.
+- Builders require cgroup v2 with `cgroup.kill` for worker cleanup. Nix is pinned to **2.33.6** for the C++ API and hook protocol.
+- Each [ARC client](deploy/ARC.md) reserves one slot on one warm builder. Scale listeners and build concurrency independently within the fixed pool.
 
 Conflicting content-addressed realisations remain errors and retain their pending roots. Unrelated outputs continue publishing. Startup reports and defers conflicting shared publication batches while admitting compatible batches, so a retained local result does not prevent the builder from becoming ready. The deferred batches remain available for a later retry. The system does not resolve nondeterministic build outputs.
 
