@@ -15,6 +15,8 @@
       build-users-group = nixbld
       sandbox = true
       sandbox-fallback = false
+      build-poll-interval = 1
+      build-hook = ${package}/bin/distributed-nix native-hook
       max-jobs = 2
       cores = 0
       min-free = 0

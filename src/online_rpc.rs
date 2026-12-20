@@ -198,10 +198,13 @@ pub async fn serve(
     service: Service,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    let pool = crate::dispatch::Pool::new(service.node.clone(), service.config.clone())?;
+    let _broker = pool.listen()?;
     Server::builder()
         .http2_keepalive_interval(Some(std::time::Duration::from_secs(20)))
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
         .add_service(crate::runner::server(&service.config)?)
+        .add_service(pool.server())
         .add_service(crate::transport::server(
             service.node.clone(),
             service.config.clone(),

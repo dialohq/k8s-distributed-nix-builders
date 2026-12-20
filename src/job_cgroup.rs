@@ -10,11 +10,15 @@ use std::{
 pub fn parent(mountpoint: &Path) -> Result<PathBuf> {
     fs::create_dir_all(mountpoint)?;
     crate::linux::mount(None, mountpoint, Some("cgroup2"), 0, None)?;
+    membership(mountpoint)
+}
+
+pub(crate) fn membership(mountpoint: &Path) -> Result<PathBuf> {
     let membership = fs::read_to_string("/proc/self/cgroup")?;
     let relative = membership
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
-        .context("ARC requires cgroup v2")?;
+        .context("workers require cgroup v2")?;
     ensure!(
         relative.starts_with('/') && !relative.split('/').any(|s| s == ".."),
         "invalid cgroup path"

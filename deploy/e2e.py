@@ -107,20 +107,65 @@ group.rmdir()
 
 
 def build(pod, expression, no_build=False, barrier=None):
-    flags = ['--max-jobs', '0'] if no_build else []
+    flags = ['--builders', '']
+    if no_build:
+        flags += ['--max-jobs', '0']
     if barrier:
         flags += ['--option', 'extra-sandbox-paths', '/run/e2e-barrier=' + barrier]
     return execute(pod, 'nix', 'build', '--impure', '--no-link', '--print-out-paths',
                    '--option', 'substituters', '', *flags, '--expr', expression).stdout.strip()
 
 
-def expression(name, ca=False, barrier=False):
+def expression(name, ca=False, barrier=False, before=""):
     return '''let r = builtins.fromJSON (builtins.readFile /etc/distributed-nix/runtime.json); in
     derivation { name = "%s"; system = builtins.currentSystem;
       builder = "${builtins.storePath r.bash}/bin/bash"; PATH = "${builtins.storePath r.coreutils}/bin";
       args = [ "-ec" "%s mkdir -p $out; echo %s > $out/result" ];
       %s
-    }''' % (name, "echo ready > /run/e2e-barrier/ready; read release < /run/e2e-barrier/release;" if barrier else "", name, ' __contentAddressed = true; outputHashMode = "recursive"; outputHashAlgo = "sha256";' if ca else '')
+    }''' % (name, "echo ready > /run/e2e-barrier/ready; read release < /run/e2e-barrier/release;" if barrier else before, name, ' __contentAddressed = true; outputHashMode = "recursive"; outputHashAlgo = "sha256";' if ca else '')
+
+
+def scheduled_builds(name):
+    command = ('nix', 'build', '--no-link', '--print-out-paths', '--impure',
+               '--option', 'substituters', '', '--max-jobs', '0', '-L')
+    names = [name + '-' + str(i) for i in range(4)]
+    expressions = {n: expression(n, before="sleep 1;") for n in names}
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        jobs = {n: [pool.submit(execute, pod, *command, '--expr', expr) for pod in builders]
+                for n, expr in expressions.items()}
+    logs = [kubectl('logs', pod).stdout for pod in builders]
+    for n, futures in jobs.items():
+        results = [job.result() for job in futures]
+        outputs = {job.stdout.strip() for job in results}
+        assert len(outputs) == 1, outputs
+        result = outputs.pop()
+        assert any("on 'builder-" in job.stderr for job in results), results
+        for pod in builders:
+            assert execute(pod, 'cat', result + '/result').stdout.strip() == n
+            assert build(pod, expressions[n], no_build=True) == result
+        executions = sum(log.count(n + '.drv from builder ') for log in logs)
+        assert executions == 1, (n, executions)
+    passed('one_execution_per_derivation_in_a_burst')
+
+    failed = expression(name + '-error', before='echo intentional-failure >&2; exit 31;')
+    job = execute(builders[0], *command, '--expr', failed, check=False)
+    assert job.returncode != 0 and 'intentional-failure' in job.stderr, job
+    executions = sum(kubectl('logs', pod).stdout.count(name + '-error.drv from builder ') for pod in builders)
+    assert executions == 1, executions
+    passed('propagate_native_failure_without_retry')
+
+    slow = expression(name + '-slow', before='sleep 60;')
+    job = execute(builders[0], *command, '--timeout', '1', '--expr', slow, check=False)
+    assert job.returncode != 0 and 'timed out' in job.stderr, job
+    def no_workers():
+        for pod in builders:
+            execute(pod, 'python3', '-c', '''
+from pathlib import Path
+parent = Path('/run/distributed-nix-cgroups') / Path('/proc/self/cgroup').read_text().strip().split('0::/')[1]
+assert not list(parent.glob('arc-build-*'))
+''')
+    eventually(no_workers, timeout=30)
+    passed('timeout_cancels_the_last_subscription')
 
 
 started = time.monotonic()
@@ -130,6 +175,7 @@ assert len(status) == 4
 assert int(execute(store, 'cat', '/proc/fs/nfsd/threads').stdout) > 0
 assert execute(store, 'findmnt', '-n', '-T', '/proc/fs/nfsd', '-o', 'FSTYPE').stdout.strip() == 'nfsd'
 name = 'helm-e2e-' + uuid.uuid4().hex[:12]
+scheduled_builds(name + '-distributed')
 plain = expression(name)
 output = build(builders[0], plain)
 for pod in builders[1:]:

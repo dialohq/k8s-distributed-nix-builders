@@ -23,7 +23,7 @@ where to place the extra listener. Missing process information only affects
 the preference. GitHub assigns work to listeners, and each job samples
 resources when it starts.
 
-Set `builders.drainSeconds` to give active GitHub jobs time to finish during
+Set `builders.drainSeconds` to give active GitHub jobs and remote builds time to finish during
 a controlled builder shutdown. This adds that many seconds to Kubernetes'
 60-second termination grace period. Zero disables draining. A terminating
 builder refuses new attachments and waits for observed workers and their
@@ -32,8 +32,10 @@ two quiet seconds. Drain applies to builders already running this version.
 An assignment still in transit, a client disconnect, a node failure or a
 forced shutdown can still interrupt a job.
 
-Additional ARC pods wait for capacity. Size ARC's maximum runner count against
-`builders.replicas * builders.runnerSlots`; attachment pods do not add capacity.
+Set ARC's minimum to the number of listeners to keep ready for a burst.
+ARC requests replacement listeners as jobs arrive. Size the maximum against
+`builders.replicas * builders.runnerSlots`. All scale sets share those slots.
+Extra clients wait for an attachment. A listener reserves no Nix build cores.
 Concurrent jobs have separate workspaces, Nix daemons, root leases and cgroups,
 and share the builder's Nix database, package paths and compute resources.
 
@@ -108,6 +110,13 @@ Admission samples CPU affinity and idle ticks, available memory and full
 memory pressure. It also checks the job's cgroup v2 ancestors for CPU quotas
 and usage, memory limits, reclaimable inactive file pages and pressure.
 Other workloads, including VMs on the host, affect these measurements.
+
+The [build hook](../README.md#scheduling-builds) applies across daemons.
+The submitted derivation and its ready inputs determine what can run on a
+peer. Remote work shares the reservation directory with local jobs and
+yields to queued local builds. Each new remote build takes one or two
+cores and a 2 GiB reservation. Joining existing work takes no extra build
+slot on the executor. A remote-only build can wait for a free peer.
 
 - Leave one eighth of RAM free up to 5 GiB and pause at 1% full memory PSI
   over ten seconds. Allow 2 GiB per build job. Each evaluator reserves its

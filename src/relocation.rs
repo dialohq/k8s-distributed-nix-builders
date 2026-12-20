@@ -64,7 +64,12 @@ impl Node {
         let intent: Intent = serde_json::from_value(read_json(&file)?)?;
         ensure!(!intent.kinds.is_empty(), "empty relocation intent");
         let _gc = Lock::acquire(&self.root.join("nix/var/nix/gc.lock"), true)?;
-        let _paths = pathlocks(&self.root, intent.kinds.keys().cloned(), intent.kinds.len())?;
+        let _paths = pathlocks(
+            &self.root,
+            intent.kinds.keys().cloned(),
+            intent.kinds.len(),
+            true,
+        )?;
         refresh_metadata(&self.lower.join("nix/store"))?;
         for (path, kind) in &intent.kinds {
             ensure!(crate::manifest::valid_path(path), "invalid relocation path");

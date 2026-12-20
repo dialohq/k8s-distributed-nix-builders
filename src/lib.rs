@@ -2,6 +2,7 @@ pub mod admissions;
 mod cache_usage;
 pub mod relocation;
 pub mod cluster;
+pub mod dispatch;
 pub mod manifest;
 pub mod native;
 pub mod node;

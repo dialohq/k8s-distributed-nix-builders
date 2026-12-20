@@ -13,6 +13,7 @@
 #include "nix/store/globals.hh"
 #include "nix/store/realisation.hh"
 #include "nix/store/derivations.hh"
+#include "nix/store/build-result.hh"
 #include <functional>
 #include <memory>
 #include <thread>
@@ -222,14 +223,76 @@ public:
     {
         nix::RemoteStore::narFromPath(path, sink);
     }
+
+    std::shared_ptr<nix::SourceAccessor> getFSAccessor(const nix::StorePath & path, bool requireValid) override
+    {
+        return nix::RemoteStore::getFSAccessor(path, requireValid);
+    }
 };
+
+nix::StorePathSet buildOutputs(nix::Store & store, const nix::Derivation & drv)
+{
+    nix::StorePathSet outputs;
+    if (drv.platform != nix::settings.thisSystem.get() || drv.isBuiltin()
+        || !drv.type().hasKnownOutputPaths() || drv.type().isImpure())
+        return {};
+    for (const auto & [name, output] : drv.outputsAndOptPaths(store)) {
+        if (!output.second) return {};
+        outputs.insert(*output.second);
+    }
+    return outputs;
+}
+
+nlohmann::json dispatch(uint32_t op, nix::Store & store, const nlohmann::json & input)
+{
+    auto drvPath = store.parseStorePath(input.at("drv").get<std::string>());
+    if (!drvPath.isDerivation()) throw nix::Error("expected a derivation");
+    if (op == 16)
+        return store.printStorePathSet(buildOutputs(store, store.readDerivation(drvPath)));
+
+    auto local = dynamic_cast<nix::LocalStore *>(&store);
+    if (!local) throw nix::Error("build requires a local worker store");
+    auto worker = nix::make_ref<SharedLocalStore>(local->config);
+    auto outputs = store.parseStorePathSet(input.at("outputs").get<nix::PathSet>());
+    if (outputs.empty()) throw nix::Error("missing outputs");
+    auto proxy = nix::openStore(input.at("source").get<std::string>()).dynamic_pointer_cast<nix::UDSRemoteStore>();
+    if (!proxy) throw nix::Error("expected a builder socket");
+    auto peer = std::make_shared<TransferClientStore>(proxy->config);
+    if (op == 18) {
+        if (outputs != buildOutputs(store, store.readDerivation(drvPath)))
+            throw nix::Error("unexpected import path for '%s'", store.printStorePath(drvPath));
+        // The parent Nix worker holds these exact output locks until this hook exits.
+        worker->locksHeld = store.printStorePathSet(outputs);
+        nix::copyPaths(*peer, *worker, outputs, nix::NoRepair, nix::NoCheckSigs, nix::NoSubstitute);
+    } else if (worker->queryValidPaths(outputs) != outputs) {
+        nix::settings.buildHook.assign({});
+        nix::settings.maxBuildJobs.assign(1);
+        nix::settings.buildCores.assign(input.at("cores").get<unsigned int>());
+        nix::settings.useSubstitutes = false;
+        auto drv = peer->readDerivation(drvPath);
+        if (buildOutputs(store, drv) != outputs)
+            throw nix::Error("derivation changed on source builder");
+        auto inputs = store.parseStorePathSet(input.at("inputs").get<nix::PathSet>());
+        for (auto & path : drv.inputSrcs)
+            if (!inputs.contains(path)) throw nix::Error("missing source path");
+        nix::copyPaths(*peer, *worker, inputs, nix::NoRepair, nix::NoCheckSigs, nix::NoSubstitute);
+        peer.reset();
+        if (!drv.inputDrvs.map.empty()) drv.inputSrcs = std::move(inputs);
+        auto result = worker->buildDerivation(drvPath, static_cast<const nix::BasicDerivation &>(drv));
+        if (auto failure = result.tryGetFailure()) return {{"failure", failure->errorMsg}};
+    }
+    if (worker->queryValidPaths(outputs) != outputs)
+        throw nix::Error("incomplete builder result for '%s'", store.printStorePath(drvPath));
+    return {{"valid", true}};
+}
 
 nlohmann::json invoke(uint32_t op, const char *uri, const nlohmann::json &input)
 {
-    if (op < DISTRIBUTED_NIX_DUMP || op > 15)
+    if (op < DISTRIBUTED_NIX_DUMP || op > 18)
         throw std::invalid_argument("unknown Nix bridge operation");
     std::call_once(initialized, [] { nix::initNix(); });
     auto store = nix::openStore(uri);
+    if (op >= 16) return dispatch(op, *store, input);
     if (op == 13) {
         nlohmann::json conflicts = nlohmann::json::array();
         for (const auto & [id, value] : input.items()) {

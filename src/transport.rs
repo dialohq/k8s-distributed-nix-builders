@@ -330,6 +330,8 @@ impl Client {
     pub fn new(endpoint: &str, token: &str, origin: bool) -> Result<Self> {
         let channel = Channel::from_shared(format!("http://{endpoint}"))?
             .connect_timeout(std::time::Duration::from_secs(5))
+            .http2_keep_alive_interval(std::time::Duration::from_secs(15))
+            .keep_alive_timeout(std::time::Duration::from_secs(10))
             .connect_lazy();
         Ok(Self {
             inner: StoreTransportClient::new(channel)
