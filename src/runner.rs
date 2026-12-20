@@ -708,7 +708,7 @@ mod tests {
         assert_eq!(client.capacity(sample()).await?.into_inner().attached, 0);
         assert!(services.iter().all(|s| s.slots.available_permits() == 4));
         let claim = async |id: &str| {
-            let samples = [(9, 6, false), (5, 5, true), (2, 2, true)]
+            let samples: Vec<_> = [(9, 6, false), (5, 5, true), (2, 2, true)]
                 .into_iter()
                 .enumerate()
                 .map(|(i, (idle, workers, concurrent_build))| {
@@ -724,7 +724,7 @@ mod tests {
                 })
                 .collect();
             crate::arc_client::reserve_preferred(
-                samples,
+                async move || samples.clone(),
                 id,
                 "build",
                 &token,
@@ -767,6 +767,68 @@ mod tests {
                 let _ = stop.recv();
             })?;
         Ok((pid, done, thread))
+    }
+
+    #[tokio::test]
+    async fn preferred_placement_rechecks_a_standby_before_accepting_less_capacity() -> Result<()> {
+        use crate::arc_client::{choose, reserve_preferred};
+        let dir = tempfile::tempdir()?;
+        let (nodes, services, servers) = builders(dir.path()).await?;
+        let token = "Bearer test-token".parse()?;
+        let (first, _held) = choose(&nodes, "first", "ci", &token, &mut Vec::new())
+            .await?
+            .unwrap();
+        assert_eq!(first, nodes[0]);
+        let (listener, listening, listener_thread) = runner_process("Runner.Listener")?;
+        let (worker, working, worker_thread) = runner_process("Runner.Worker")?;
+        let (listener, worker) = (listener.await?, worker.await?);
+        let group = dir.path().join("0/no-cgroups/arc-first");
+        fs::create_dir_all(&group)?;
+        let procs = group.join("cgroup.procs");
+        let trial = async |other: u32, start_worker: bool, fresh: u32| -> Result<_> {
+            fs::write(&procs, format!("{listener}\n"))?;
+            let mut passes = 0;
+            let sample = async || {
+                passes += 1;
+                assert!(passes <= 2);
+                if passes == 2 && start_worker {
+                    fs::write(&procs, format!("{listener}\n{worker}\n")).unwrap();
+                }
+                let hint = |workers, attached| RunnerCapacity {
+                    idle: workers + 2,
+                    workers,
+                    concurrent_build: true,
+                    attached,
+                };
+                vec![
+                    (
+                        nodes[0].as_str(),
+                        hint(if passes == 1 { 6 } else { fresh }, 1),
+                    ),
+                    (nodes[1].as_str(), hint(other, 1)),
+                ]
+            };
+            let (node, (input, mut events)) =
+                reserve_preferred(sample, "next", "ci", &token, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            drop(input);
+            assert!(events.message().await?.is_none());
+            Ok((node, passes))
+        };
+        assert_eq!(trial(6, false, 6).await?, (nodes[1].as_str(), 1));
+        assert_eq!(trial(4, false, 6).await?, (nodes[1].as_str(), 2));
+        assert_eq!(trial(4, true, 6).await?, (nodes[0].as_str(), 2));
+        assert_eq!(trial(4, true, 2).await?, (nodes[1].as_str(), 2));
+        assert_eq!(services[0].slots.available_permits(), 3);
+        assert_eq!(services[1].slots.available_permits(), 4);
+        drop((listening, working));
+        listener_thread.join().unwrap();
+        worker_thread.join().unwrap();
+        for server in servers {
+            server.abort();
+        }
+        Ok(())
     }
 
     #[tokio::test]

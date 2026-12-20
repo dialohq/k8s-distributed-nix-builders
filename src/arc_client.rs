@@ -16,6 +16,7 @@ use tonic::{Request, Status, transport::Endpoint};
 
 type Reservation = (mpsc::Sender<RunnerInput>, tonic::Streaming<RunnerEvent>);
 type Token = tonic::metadata::MetadataValue<tonic::metadata::Ascii>;
+const STANDBY_RECHECK: Duration = Duration::from_millis(1500);
 
 async fn client(address: &str) -> Result<RunnerPoolClient<tonic::transport::Channel>, Status> {
     let endpoint = Endpoint::from_shared(format!("http://{address}"))
@@ -64,22 +65,20 @@ async fn reserve(
     Ok((sender, response))
 }
 
-fn preference(hint: &RunnerCapacity) -> (u64, Reverse<u64>, u32) {
+fn ci_score(hint: &RunnerCapacity) -> u64 {
     let stages = if hint.concurrent_build { 2 } else { 1 };
-    (
-        u64::from(hint.workers) * stages,
-        Reverse(hint.attached),
-        hint.idle,
-    )
+    u64::from(hint.workers) * stages
 }
 
-async fn prefer_ci<'a>(
+fn preference(hint: &RunnerCapacity) -> (u64, Reverse<u64>, u32) {
+    (ci_score(hint), Reverse(hint.attached), hint.idle)
+}
+
+async fn sample_ci<'a>(
     nodes: &'a [String],
-    id: &str,
-    pool: &str,
     token: &Token,
-) -> Option<(&'a str, Reservation)> {
-    let budget = Duration::from_millis(350);
+    budget: Duration,
+) -> Vec<(&'a str, RunnerCapacity)> {
     let probes = nodes.iter().map(|address| async move {
         let probe = async {
             let mut request = Request::new(Empty {});
@@ -95,41 +94,56 @@ async fn prefer_ci<'a>(
             .into_inner();
         (hint.workers > 0).then_some((address.as_str(), hint))
     });
-    let options = join_all(probes)
-        .await
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    reserve_preferred(options, id, pool, token, budget).await
+    join_all(probes).await.into_iter().flatten().collect()
 }
 
 pub(crate) async fn reserve_preferred<'a>(
-    mut options: Vec<(&'a str, RunnerCapacity)>,
+    mut sample: impl AsyncFnMut() -> Vec<(&'a str, RunnerCapacity)>,
     id: &str,
     pool: &str,
     token: &Token,
     budget: Duration,
 ) -> Option<(&'a str, Reservation)> {
-    options.sort_by_key(|(_, hint)| Reverse(preference(hint)));
-    let deadline = tokio::time::Instant::now() + budget;
-    for (address, hint) in options {
-        // A competing claim or a standby in this pool invalidates the sample.
-        let claim = reserve(
-            address,
-            id,
-            pool,
-            token.clone(),
-            hint.attached.saturating_add(1),
-        );
-        if let Ok(Ok(slot)) = tokio::time::timeout_at(deadline, claim).await {
-            eprintln!(
-                "CI placement: {} idle CPUs, {} evaluation workers, concurrent build: {}",
-                hint.idle, hint.workers, hint.concurrent_build
+    let mut resample = true;
+    'measure: loop {
+        let mut options = sample().await;
+        options.sort_by_key(|(_, hint)| Reverse(preference(hint)));
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut standby = None;
+        for (address, hint) in options {
+            if standby.is_some_and(|score| score > ci_score(&hint)) {
+                resample = false;
+                eprintln!("Rechecking CI capacity after a standby conflict");
+                tokio::time::sleep(STANDBY_RECHECK).await;
+                continue 'measure;
+            }
+            let claim = reserve(
+                address,
+                id,
+                pool,
+                token.clone(),
+                hint.attached.saturating_add(1),
             );
-            return Some((address, slot));
+            match tokio::time::timeout_at(deadline, claim).await {
+                Ok(Ok(slot)) => {
+                    eprintln!(
+                        "CI placement: {} idle CPUs, {} evaluation workers, concurrent build: {}",
+                        hint.idle, hint.workers, hint.concurrent_build
+                    );
+                    return Some((address, slot));
+                }
+                Ok(Err(status)) if resample && is_standby(&status) => {
+                    standby = Some(ci_score(&hint));
+                }
+                _ => {}
+            }
         }
+        return None;
     }
-    None
+}
+
+fn is_standby(status: &Status) -> bool {
+    status.code() == tonic::Code::Aborted && status.metadata().contains_key(crate::runner::STANDBY)
 }
 
 pub(crate) async fn choose<'a>(
@@ -167,7 +181,7 @@ pub(crate) async fn choose<'a>(
             match result {
                 Ok(slot) => return Ok(Some((address, slot))),
                 Err(status) if status.code() == tonic::Code::Aborted && limit != 0 => {
-                    all_standby &= status.metadata().contains_key(crate::runner::STANDBY);
+                    all_standby &= is_standby(&status);
                     let hint = status
                         .metadata()
                         .get(crate::runner::NEXT_LIMIT)
@@ -194,7 +208,7 @@ pub(crate) async fn choose<'a>(
         // ARC can request a replacement before the assigned listener spawns Runner.Worker.
         if resample && all_standby && next.len() == nodes.len() && started.elapsed() < budget {
             resample = false;
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(STANDBY_RECHECK).await;
             started = tokio::time::Instant::now();
             limit = 1;
         } else if next.len() <= 1 || next_limit == u64::MAX || started.elapsed() >= budget {
@@ -256,7 +270,10 @@ pub async fn run() -> Result<i32> {
         let mut waiting = Vec::new();
         let find = async {
             if prefer && config.nodes.len() > 1 {
-                if let Some(slot) = prefer_ci(&config.nodes, &id, &scale_set, &token).await {
+                let budget = Duration::from_millis(350);
+                let probe = || sample_ci(&config.nodes, &token, budget);
+                if let Some(slot) = reserve_preferred(probe, &id, &scale_set, &token, budget).await
+                {
                     return Ok(Some(slot));
                 }
             }
