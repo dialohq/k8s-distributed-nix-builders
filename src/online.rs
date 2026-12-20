@@ -158,6 +158,14 @@ pub fn pin_runtime(paths: &[String]) -> Result<Value> {
 }
 
 impl Node {
+    pub(crate) fn client_root_directories(&self) -> Result<BTreeSet<PathBuf>> {
+        let directory = self.root.join(ROOTS);
+        if !directory.try_exists()? {
+            return Ok(BTreeSet::new());
+        }
+        fs::read_dir(directory)?.map(|e| Ok(e?.path())).collect()
+    }
+
     pub fn prune_client_roots(&self, pods: &BTreeSet<String>) -> Result<()> {
         let gate = Lock::acquire(&self.base.join("online-roots.lock"), false)?;
         self.prune_client_roots_locked(pods, &gate)
@@ -210,12 +218,8 @@ impl Node {
 
     pub fn client_roots(&self) -> Result<BTreeSet<String>> {
         let mut roots = BTreeSet::new();
-        let directory = self.root.join(ROOTS);
-        if !directory.exists() {
-            return Ok(roots);
-        }
-        for group in fs::read_dir(directory)? {
-            for entry in fs::read_dir(group?.path())? {
+        for group in self.client_root_directories()? {
+            for entry in fs::read_dir(group)? {
                 let target = fs::read_link(entry?.path())?
                     .to_str()
                     .context("root path")?

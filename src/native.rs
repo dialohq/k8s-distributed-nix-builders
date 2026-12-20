@@ -132,6 +132,16 @@ pub fn valid_paths(root: &Path, paths: &[String]) -> Result<Value> {
     ensure!(paths.iter().all(|p| valid_path(p)), "invalid store path");
     call(6, root, &serde_json::to_vec(paths)?)
 }
+pub(crate) fn valid_closure(
+    root: &Path,
+    roots: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>> {
+    Ok(serde_json::from_value(call(
+        15,
+        root,
+        &serde_json::to_vec(roots)?,
+    )?)?)
+}
 pub fn dump_realisations(root: &Path, pending: &[Value]) -> Result<Value> {
     call(7, root, &serde_json::to_vec(pending)?)
 }
@@ -190,6 +200,10 @@ mod tests {
         let roots = [drv.trim().to_owned()];
         let manifest = dump(&source, &roots)?;
         assert_eq!(manifest.paths.len(), 2);
+        let absent = "/nix/store/00000000000000000000000000000000-absent".to_owned();
+        let closure = valid_closure(&source, &[roots[0].clone(), absent.clone()].into())?;
+        assert_eq!(closure, manifest.paths.keys().cloned().collect());
+        assert!(valid_closure(&source, &[absent].into())?.is_empty());
         let input = manifest.paths.keys().find(|p| *p != &roots[0]).unwrap();
         let target_uri = target.to_str().unwrap();
         copy(&source, target_uri, std::slice::from_ref(input))?;
