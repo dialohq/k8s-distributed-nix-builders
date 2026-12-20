@@ -26,6 +26,13 @@ record once, merge new signatures and fill missing dependency sets.
 Replaying the same record leaves the database unchanged. Existing rows,
 the storage schema and the Nix CLI stay intact.
 
+The [WAL patch](native/sqlite-wal.patch) leaves the `-shm` file to SQLite.
+Nix 2.33.6 opens and closes it separately to check for ZFS. On Linux a
+close releases the process's POSIX locks on that file, including another
+connection's reader lock. A peer can then truncate the WAL index under a
+live reader. The builder can open the same database through both Nix and
+rusqlite. A guard around just the first Nix open would miss the latter.
+
 Two tables replace the historical JSON scan:
 
 - `paths` indexes each known store path and its local/copy/symlink/mount kind.

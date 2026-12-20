@@ -26,6 +26,43 @@ fn seed(source: &Path) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_a_native_store_preserves_the_existing_wal_reader() -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("store");
+    let paths = seed(&root)?;
+    let dir = root.join("nix/var/nix/db");
+    let shm = fs::File::open(dir.join("db.sqlite-shm"))?;
+    let db = rusqlite::Connection::open_with_flags(
+        dir.join("db.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.execute_batch("BEGIN; SELECT count(*) FROM ValidPaths;")?;
+
+    let has_lease = || -> Result<bool> {
+        // SQLite holds a shared dead-man switch at byte 128. OFD queries see our own POSIX locks.
+        let mut lock = libc::flock {
+            l_type: libc::F_WRLCK as _,
+            l_whence: libc::SEEK_SET as _,
+            l_start: 128,
+            l_len: 1,
+            l_pid: 0,
+        };
+        if unsafe { libc::fcntl(shm.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(i32::from(lock.l_type) == libc::F_RDLCK && lock.l_pid == std::process::id() as i32)
+    };
+    ensure!(has_lease()?, "missing SQLite WAL reader lock");
+    native::dump(&root, &paths)?;
+    ensure!(has_lease()?, "second store dropped the WAL reader lock");
+    db.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
 #[test]
 fn independent_writers_publish_complete_realisations() -> Result<()> {
     const WORKER: &str = "TEST_REGISTER_STORE";

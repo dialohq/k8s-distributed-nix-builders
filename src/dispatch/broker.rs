@@ -19,10 +19,10 @@ pub(super) fn event(kind: Kind, data: impl Into<Vec<u8>>) -> BuildEvent {
     }
 }
 
-fn rejection_reply(job: &BuildRequest, status: &Status) -> Kind {
+fn rejection_reply(status: &Status) -> Kind {
     // A decline lets every subscriber build locally. A postponement releases
     // the Nix output locks and asks for a new assignment.
-    if status.code() == tonic::Code::ResourceExhausted && job.failed_target == 0 {
+    if status.code() == tonic::Code::ResourceExhausted {
         Kind::Postpone
     } else {
         Kind::Decline
@@ -118,7 +118,7 @@ impl Pool {
         let (lease, assigned) = match assignment {
             Ok(reply) => reply,
             Err(status) => {
-                write_frame(&mut socket, &event(rejection_reply(&job, &status), [])).await?;
+                write_frame(&mut socket, &event(rejection_reply(&status), [])).await?;
                 return Ok(());
             }
         };
@@ -154,7 +154,7 @@ impl Pool {
             let mut work = match ready {
                 Ok(work) => work,
                 Err(status) => {
-                    let reply = rejection_reply(&job, &status);
+                    let reply = rejection_reply(&status);
                     if reply == Kind::Decline {
                         eprintln!("builder {} could not reserve {}", target - 1, job.drv);
                     }
@@ -253,23 +253,11 @@ mod tests {
     }
 
     #[test]
-    fn capacity_races_rejoin_the_pool_even_with_local_slots() {
+    fn capacity_races_rejoin_the_pool() {
         let busy = Status::resource_exhausted("busy");
         let offline = Status::unavailable("offline");
-        for (local_slots, willing) in [(0, false), (1, false), (1, true)] {
-            let job = BuildRequest {
-                local_slots,
-                willing,
-                ..Default::default()
-            };
-            assert_eq!(rejection_reply(&job, &busy), Kind::Postpone);
-            assert_eq!(rejection_reply(&job, &offline), Kind::Decline);
-        }
-        let retry = BuildRequest {
-            failed_target: 2,
-            ..Default::default()
-        };
-        assert_eq!(rejection_reply(&retry, &busy), Kind::Decline);
+        assert_eq!(rejection_reply(&busy), Kind::Postpone);
+        assert_eq!(rejection_reply(&offline), Kind::Decline);
     }
 
     #[test]
