@@ -43,6 +43,23 @@ updates and probes the lock at that exact point.
   the child. Pod replacement additionally requires exclusive PVC ownership;
   this does not replace Kubernetes/storage fencing on node failure.
 
+## Native dispatch
+
+- The coordinator keeps an assignment alive while a broker holds its response stream.
+  Concurrent requests for a derivation share a worker subscription. A replacement
+  excludes both the lost worker and callers holding the output locks.
+- A local assignment follows the original Nix output lock inode. Nix may release
+  that lock without registering the path. A waiting worker rechecks validity
+  and acquires capacity before building in that case.
+- An executor holds its root lease and shared maintenance gate through the last
+  import or cancellation. The origin only imports outputs that match its local
+  derivation, under the parent worker's output locks. Live admission tries each
+  output lock without blocking. Contention releases the export gate and leaves
+  the publication pending for retry.
+- The relocation scan can skip a batch that was completely protected while
+  client root directories and pending entries are unchanged. Moves always
+  require a fresh protection check under the maintenance and admission gates.
+
 ## Remaining timers
 
 Network connection deadlines, Kubernetes readiness polling, and subprocess

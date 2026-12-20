@@ -77,6 +77,15 @@ fn execute() -> Result<()> {
             }
         });
     }
+    if args[0] == "native-hook" {
+        return distributed_nix::dispatch::build_hook();
+    }
+    if args[0] == "native-capacity" {
+        return distributed_nix::dispatch::capacity(args.get(1).map(|s| s.parse()).transpose()?);
+    }
+    if args[0] == "native-realise" {
+        return distributed_nix::dispatch::worker(arg(&args, 1)?);
+    }
     if args[0] == "native-transfer" {
         let writable = match arg(&args, 2)? {
             "import" => true,

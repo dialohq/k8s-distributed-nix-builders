@@ -70,6 +70,14 @@ pub fn group(base: &Path, root: &Path, pod: Option<&str>) -> Result<RootGroup> {
 }
 
 impl RootGroup {
+    pub(crate) fn pin(&self, node: &Node, paths: &[String]) -> Result<()> {
+        ensure!(
+            try_pin(&node.base, &node.root, &self.name, paths)?,
+            "outputs retiring"
+        );
+        Ok(())
+    }
+
     pub fn activate(&self) -> Result<()> {
         ROOT_GROUP
             .set(self.name.clone())

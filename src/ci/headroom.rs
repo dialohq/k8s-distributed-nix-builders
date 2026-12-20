@@ -168,6 +168,14 @@ fn hierarchy(root: &Path, membership: &str) -> Result<Vec<Limits>> {
 }
 
 pub(super) fn sample(ceiling: Option<usize>) -> Result<Room> {
+    measure(ceiling, 100)
+}
+
+pub(super) fn offer() -> Result<Room> {
+    measure(None, 25)
+}
+
+fn measure(ceiling: Option<usize>, first_ms: u64) -> Result<Room> {
     let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     if unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&mask), &mut mask) } != 0 {
         return Err(io::Error::last_os_error().into());
@@ -185,7 +193,7 @@ pub(super) fn sample(ceiling: Option<usize>) -> Result<Room> {
         memory: u64::MAX,
         pressure: 0.0,
     };
-    for ms in [100, 400] {
+    for ms in [first_ms, 400] {
         thread::sleep(Duration::from_millis(ms));
         let (now, free) = ticks(&fs::read_to_string("/proc/stat")?, &mask)?;
         let ticks = free.saturating_sub(idle) * cpus as u64;

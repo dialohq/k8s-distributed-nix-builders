@@ -145,13 +145,18 @@ pub unsafe extern "C" fn distributed_nix_runtime_v1(
     status
 }
 
-pub fn native_connection(root: &str, trusted: bool) -> Result<()> {
+pub(crate) fn enter_worker(root: &str) -> Result<crate::online::RootGroup> {
     let group = crate::online::native_group(Path::new(root))?;
     group.activate()?;
     for file in ["/proc", "/etc/resolv.conf"] {
         crate::linux::bind(Path::new(file), Path::new(&format!("{root}{file}")))?;
     }
     crate::node::enter_root(root)?;
+    Ok(group)
+}
+
+pub fn native_connection(root: &str, trusted: bool) -> Result<()> {
+    let _group = enter_worker(root)?;
     crate::native::serve(trusted)
 }
 

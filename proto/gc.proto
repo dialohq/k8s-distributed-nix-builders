@@ -36,6 +36,42 @@ message StoreRequest {
 }
 message StoreReply { bytes json = 1; }
 
+// Only the coordinator assigns a builder. Builders pull pinned inputs from
+// another configured participant through the existing export-only transport.
+service BuildPool {
+  rpc Inspect(BuildRequest) returns (BuildOffer);
+  rpc Place(BuildRequest) returns (stream Assignment);
+  rpc Execute(stream BuildInput) returns (stream BuildEvent);
+}
+message BuildRequest {
+  string drv = 1;
+  repeated string outputs = 2;
+  uint32 origin = 3;
+  uint32 cores = 4;
+  bool willing = 5;
+  uint32 local_slots = 6;
+  uint32 failed_target = 7;
+  uint32 worker = 8;
+}
+message BuildOffer {
+  uint32 idle = 1;
+  uint64 memory = 2;
+  bool hit = 3;
+}
+message Assignment {
+  uint32 target = 1;
+  bool reuse = 2;
+}
+message BuildInput {
+  BuildRequest request = 1;
+  repeated string inputs = 2;
+}
+message BuildEvent {
+  enum Kind { RESERVED = 0; OUTPUT = 1; BUILT = 2; FAILED = 3; DECLINE = 4; POSTPONE = 5; INTERRUPTED = 6; }
+  Kind kind = 1;
+  bytes data = 2;
+}
+
 // Runs only the image's configured GitHub runner, never caller-supplied commands.
 service RunnerPool {
   rpc Attach(stream RunnerInput) returns (stream RunnerEvent);

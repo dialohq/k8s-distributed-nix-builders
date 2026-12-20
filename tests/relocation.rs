@@ -80,6 +80,28 @@ fn target(node: &Node, path: &str) -> PathBuf {
     node.root.join(path.trim_start_matches('/'))
 }
 
+#[test]
+fn live_admission_releases_export_gate_for_busy_outputs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (worker, mut paths, file) = fixture(temp.path())?;
+    paths.sort();
+    let locked = target(&worker, &format!("{}.lock", paths[1]));
+    let held = Lock::acquire(&locked, false)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| -> Result<()> {
+        s.spawn(|| tx.send(worker.admit(&file, false)).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(held);
+        ensure!(result?.unwrap_err().to_string().contains("Nix output busy"));
+        Ok(())
+    })?;
+    for path in ["online-roots.lock", "admit.lock"] {
+        ensure!(Lock::try_exclusive(&worker.base.join(path))?.is_some());
+    }
+    worker.admit(&file, false)?;
+    Ok(())
+}
+
 fn verify(node: &Node, paths: &[String]) -> Result<()> {
     for path in paths {
         let to = target(node, path);

@@ -172,6 +172,37 @@ fn reservations(dir: &Path) -> Result<Booked> {
     Ok(booked)
 }
 
+fn remote_room(room: Room, booked: &Booked) -> (usize, u64) {
+    let memory = room.memory.saturating_sub(booked.bytes);
+    if memory < PER_JOB || room.pressure >= 1.0 || !booked.waiting.is_empty() {
+        return (0, memory);
+    }
+    let free = room
+        .cpus
+        .saturating_sub(booked.cpus)
+        .min(room.idle.saturating_sub(booked.starting));
+    (free, memory)
+}
+
+pub(crate) fn remote_capacity(cores: Option<usize>) -> Result<((usize, u64), Option<Lock>)> {
+    let dir = directory()?;
+    let room = match cores {
+        None => headroom::offer()?,
+        Some(_) => headroom::sample(None)?,
+    };
+    let _guard = Lock::acquire(&dir.join("lock"), false)?;
+    let (free, memory) = remote_room(room, &reservations(&dir)?);
+    let Some(ceiling) = cores.filter(|_| free > 0) else {
+        return Ok(((free, memory), None));
+    };
+    let width = free.min(ceiling).min((PER_JOB / GIB) as usize);
+    ensure!(width > 0, "missing build cores");
+    let path = dir.join(format!("{}.build", process::id()));
+    let lease = Lock::try_exclusive(&path)?.context("duplicate remote reservation")?;
+    fs::write(&path, format!("1 {width}"))?;
+    Ok(((width, memory), Some(lease)))
+}
+
 fn reserve(
     dir: &Path,
     room: Room,
@@ -285,6 +316,42 @@ pub(super) fn acquire(label: &str, request: Request) -> Result<(Grant, Lock)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_builds_share_reservations_and_yield_to_local_waiters() {
+        let mut booked = Booked {
+            cpus: 2,
+            starting: 1,
+            bytes: PER_JOB,
+            ..Default::default()
+        };
+        assert_eq!(remote_room(ROOM, &booked), (10, ROOM.memory - PER_JOB));
+        assert_eq!(remote_room(Room { idle: 2, ..ROOM }, &booked).0, 1);
+        assert_eq!(
+            remote_room(
+                Room {
+                    memory: 2 * PER_JOB - 1,
+                    ..ROOM
+                },
+                &booked
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            remote_room(
+                Room {
+                    pressure: 1.0,
+                    ..ROOM
+                },
+                &booked
+            )
+            .0,
+            0
+        );
+        booked.waiting.insert(1);
+        assert_eq!(remote_room(ROOM, &booked).0, 0);
+    }
+
     use super::*;
     const ROOM: Room = Room {
         cpus: 12,

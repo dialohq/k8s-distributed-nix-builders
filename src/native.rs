@@ -41,7 +41,7 @@ impl Drop for Buffer {
         unsafe { distributed_nix_buffer_free_v1(self) };
     }
 }
-fn call(operation: u32, root: &Path, input: &[u8]) -> Result<Value> {
+pub(crate) fn call(operation: u32, root: &Path, input: &[u8]) -> Result<Value> {
     let store = CString::new(root.as_os_str().as_bytes()).context("NUL in store path")?;
     let mut output = Buffer {
         data: std::ptr::null_mut(),

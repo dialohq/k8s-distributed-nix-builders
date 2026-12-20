@@ -24,7 +24,7 @@ use tokio::{
 };
 
 pub const BOOTSTRAP_PROGRESS: &str = "/run/distributed-nix-bootstrap-progress";
-const READY: &str = "/run/distributed-nix-ready";
+pub(crate) const READY: &str = "/run/distributed-nix-ready";
 const BUILDS: &str = "/run/distributed-nix-builds";
 const MAX_STALL: Duration = Duration::from_secs(20 * 60);
 
@@ -559,7 +559,9 @@ pub fn run() -> Result<()> {
         let ready = fs::remove_file(READY).is_ok();
         let result = if ready && result.is_ok() && role == Role::Builder {
             tokio::select! {
-                result = crate::runner::drain(drain) => result,
+                result = async {
+                    tokio::try_join!(crate::runner::drain(drain), crate::dispatch::drain(drain))
+                } => result.map(|_| ()),
                 error = failure.recv() => Err(error.unwrap_or_else(|| anyhow::anyhow!("process supervisor closed"))),
             }
         } else {

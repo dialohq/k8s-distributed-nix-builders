@@ -171,6 +171,7 @@ pub(crate) fn pathlocks(
     root: &Path,
     paths: impl Iterator<Item = String>,
     count: usize,
+    wait: bool,
 ) -> Result<Vec<Lock>> {
     // SAFETY: initialized rlimit pointer, platform constants supplied by libc.
     unsafe {
@@ -191,7 +192,12 @@ pub(crate) fn pathlocks(
     let mut held = Vec::new();
     for p in paths {
         loop {
-            let l = Lock::acquire(&physical(root, &format!("{p}.lock")), false)?;
+            let file = physical(root, &format!("{p}.lock"));
+            let l = if wait {
+                Lock::acquire(&file, false)?
+            } else {
+                Lock::try_exclusive(&file)?.with_context(|| format!("Nix output busy: {p}"))?
+            };
             // Nix marks unlinked lock files. Reopen rather than locking an orphan inode.
             if !l.stale()? {
                 held.push(l);
@@ -214,7 +220,8 @@ impl Node {
         };
         let _admit = Lock::acquire(&self.base.join("admit.lock"), false)?;
         let _gc = Lock::acquire(&self.root.join("nix/var/nix/gc.lock"), true)?;
-        let _paths = pathlocks(&self.root, m.paths.keys().cloned(), m.paths.len())?;
+        // A live Nix hook may hold an output lock while waiting for a peer's export gate.
+        let _paths = pathlocks(&self.root, m.paths.keys().cloned(), m.paths.len(), recovery)?;
         refresh_metadata(&self.lower.join("nix/store"))?;
         // Only accept metadata durably published alongside the shared collection.
         if !recovery {
@@ -511,7 +518,7 @@ impl Node {
             let _admit = Lock::acquire(&self.base.join("admit.lock"), false)?;
             let plan = Admissions::open(&self.base.join("admissions"))?.plan()?;
             let _gc = Lock::acquire(&self.root.join("nix/var/nix/gc.lock"), true)?;
-            let _paths = pathlocks(&self.root, plan.keys().cloned(), plan.len())?;
+            let _paths = pathlocks(&self.root, plan.keys().cloned(), plan.len(), true)?;
             let report = self.restore_paths(&plan)?;
             (plan, report)
         };

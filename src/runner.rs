@@ -50,12 +50,12 @@ pub struct Runtime {
 }
 
 pub fn prepare() -> Result<()> {
+    let cgroup = crate::job_cgroup::parent(Path::new("/run/distributed-nix-cgroups"))?;
     let image: serde_json::Value =
         serde_json::from_slice(&fs::read("/etc/distributed-nix/runtime.json")?)?;
     let Some(program) = image["githubRunner"].as_str() else {
         return Ok(());
     };
-    let cgroup = crate::job_cgroup::parent(Path::new("/run/distributed-nix-cgroups"))?;
     for path in [
         "/work/arc",
         "/work/cache",

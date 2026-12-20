@@ -1,0 +1,254 @@
+use super::*;
+use anyhow::bail;
+use build_event::Kind;
+use std::{
+    fs::{self, File},
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+};
+use tokio::{
+    net::UnixListener,
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+pub(super) fn event(kind: Kind, data: impl Into<Vec<u8>>) -> BuildEvent {
+    BuildEvent {
+        kind: kind as i32,
+        data: data.into(),
+    }
+}
+
+pub(super) struct Export {
+    pub uri: String,
+    _proxy: crate::transport::Proxy,
+    _dir: tempfile::TempDir,
+}
+
+pub(crate) struct Broker(tokio::task::JoinHandle<()>);
+impl Drop for Broker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Pool {
+    pub(super) fn proxy(&self, from: usize) -> Result<Export> {
+        let dir = tempfile::tempdir_in(&self.node.base)?;
+        let file = dir.path().join("store.sock");
+        let proxy = self.export(from)?.proxy(&file)?;
+        let relative = file.strip_prefix(&self.node.base)?;
+        Ok(Export {
+            uri: format!("unix:///run/distributed-nix/{}", relative.display()),
+            _dir: dir,
+            _proxy: proxy,
+        })
+    }
+
+    pub(crate) fn listen(&self) -> Result<Option<Broker>> {
+        if self.index == 0 || self.peers.len() < 3 {
+            return Ok(None);
+        }
+        let file = self.node.base.join("dispatch.sock");
+        if file.try_exists()? {
+            fs::remove_file(&file)?;
+        }
+        let listener = UnixListener::bind(&file)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        let pool = self.clone();
+        let limit = Arc::new(Semaphore::new(64));
+        Ok(Some(Broker(tokio::spawn(async move {
+            let mut active = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((connection, _)) = accepted else { break };
+                        if connection.peer_cred().map(|u| u.uid()).ok() != Some(0) {
+                            continue;
+                        }
+                        let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                        let pool = pool.clone();
+                        active.spawn(async move {
+                            let _permit = permit;
+                            if let Err(e) = pool.handle(connection).await {
+                                eprintln!("Nix scheduler: {e:#}");
+                            }
+                        });
+                    }
+                    _ = active.join_next(), if !active.is_empty() => (),
+                }
+            }
+        }))))
+    }
+
+    async fn handle(&self, mut socket: UnixStream) -> Result<()> {
+        let mut job: BuildRequest = timeout(SETUP, read_frame(&mut socket)).await??;
+        job.origin = self.index as u32;
+        self.validate(&job)?;
+        let assignment = timeout(SETUP, async {
+            let mut stream = self.peers[0]
+                .clone()
+                .place(self.request(job.clone()))
+                .await?
+                .into_inner();
+            let assigned = stream
+                .message()
+                .await?
+                .ok_or_else(|| Status::unavailable("no assignment"))?;
+            Ok::<_, Status>((stream, assigned))
+        })
+        .await;
+        let (lease, assigned) = match assignment {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(status))
+                if status.code() == tonic::Code::ResourceExhausted
+                    && job.local_slots == 0
+                    && job.failed_target == 0 =>
+            {
+                write_frame(&mut socket, &event(Kind::Postpone, [])).await?;
+                return Ok(());
+            }
+            _ => {
+                write_frame(&mut socket, &event(Kind::Decline, [])).await?;
+                return Ok(());
+            }
+        };
+        let target = assigned.target as usize;
+        if target == self.index {
+            if !job.willing {
+                write_frame(&mut socket, &event(Kind::Postpone, [])).await?;
+                return Ok(());
+            }
+            let held = output_lock(&self.node, &job)?;
+            write_frame(&mut socket, &event(Kind::Decline, [])).await?;
+            drop(socket);
+            if let Some(lock) = held {
+                wait_for_local_build(&lock).await?;
+            }
+        } else {
+            let (send, recv) = mpsc::channel(2);
+            send.try_send(BuildInput {
+                request: Some(job.clone()),
+                inputs: vec![],
+            })?;
+            let mut peer = self.peers.get(target).context("unknown builder")?.clone();
+            let request = self.request(ReceiverStream::new(recv));
+            let ready = timeout(SETUP, async {
+                let mut stream = peer.execute(request).await?.into_inner();
+                match stream.message().await? {
+                    Some(first) if first.kind == Kind::Reserved as i32 => Ok(stream),
+                    _ => Err(Status::unavailable("builder stopped before reservation")),
+                }
+            })
+            .await;
+            let mut work = match ready {
+                Ok(Ok(work)) => work,
+                Ok(Err(status)) if status.code() == tonic::Code::ResourceExhausted => {
+                    let reply = if job.local_slots == 0 && job.failed_target == 0 {
+                        Kind::Postpone
+                    } else {
+                        Kind::Decline
+                    };
+                    write_frame(&mut socket, &event(reply, [])).await?;
+                    return Ok(());
+                }
+                _ => {
+                    eprintln!("builder {} could not reserve {}", target - 1, job.drv);
+                    write_frame(&mut socket, &event(Kind::Decline, [])).await?;
+                    return Ok(());
+                }
+            };
+            write_frame(
+                &mut socket,
+                &event(Kind::Reserved, (target - 1).to_string()),
+            )
+            .await?;
+            let inputs: BuildInput = read_frame(&mut socket).await?;
+            send.send(inputs).await?;
+            drop(send);
+            let mut eof = [0u8; 1];
+            loop {
+                let message = tokio::select! {
+                    _ = socket.read(&mut eof) => return Ok(()),
+                    result = work.message() => match result {
+                        Ok(Some(message)) => message,
+                        _ => event(Kind::Interrupted, b"builder disconnected\n"),
+                    },
+                };
+                match Kind::try_from(message.kind)? {
+                    Kind::Output => write_frame(&mut socket, &message).await?,
+                    Kind::Failed => {
+                        write_frame(&mut socket, &message).await?;
+                        break;
+                    }
+                    Kind::Interrupted => {
+                        write_frame(&mut socket, &message).await?;
+                        socket.read(&mut eof).await?;
+                        break;
+                    }
+                    Kind::Built => {
+                        let export = self.proxy(target)?;
+                        write_frame(&mut socket, &event(Kind::Built, export.uri.as_bytes()))
+                            .await?;
+                        socket.read(&mut eof).await?;
+                        break;
+                    }
+                    _ => bail!("unexpected builder event"),
+                }
+            }
+        }
+        drop(lease);
+        Ok(())
+    }
+}
+
+// Nix closes its build-hook request pipe before all locally declined builds finish.
+// It holds the original .lock inode exclusively through output registration.
+pub(super) fn output_lock(node: &Node, job: &BuildRequest) -> Result<Option<File>> {
+    let path = node
+        .root
+        .join(format!("{}.lock", job.outputs[0].trim_start_matches('/')));
+    match File::open(path) {
+        Ok(file) if locked(&file)? => Ok(Some(file)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn locked(lock: &File) -> Result<bool> {
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        return Ok(true);
+    }
+    Err(e.into())
+}
+
+pub(super) async fn wait_for_local_build(lock: &File) -> Result<()> {
+    while locked(lock)? {
+        sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_lease_tracks_the_original_output_lock() -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let held = temp.as_file();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let observer = File::open(temp.path())?;
+        fs::remove_file(temp.path())?;
+        let _replacement = crate::util::Lock::acquire(temp.path(), false)?;
+        assert!(locked(&observer)?);
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) }, 0);
+        assert!(!locked(&observer)?);
+        assert!(locked(&File::open(temp.path())?)?);
+        Ok(())
+    }
+}
