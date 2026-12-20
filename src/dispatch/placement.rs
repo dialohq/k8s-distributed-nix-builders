@@ -79,6 +79,9 @@ impl Routes {
             })
             .cloned()
             .collect();
+        if job.failed_target != 0 && eligible.is_empty() {
+            return Err(Status::unavailable("no independent builder for recovery"));
+        }
         let worker = (job.origin, job.worker);
         // Nix can offer several ready derivations before it starts a declined local build.
         let local = routes
@@ -231,7 +234,7 @@ mod tests {
             failed_target: 0,
         }
     }
-    fn offers(cpu: [u32; 3]) -> Vec<(u32, BuildOffer)> {
+    fn offers<const N: usize>(cpu: [u32; N]) -> Vec<(u32, BuildOffer)> {
         cpu.into_iter()
             .enumerate()
             .map(|(i, idle)| {
@@ -293,7 +296,14 @@ mod tests {
         assert_eq!(second.target, 3);
         a.failed_target = 3;
         b.failed_target = 3;
-        assert!(routes.lookup(&a, Some(&offers([8, 10, 12])))?.is_none());
+        assert_eq!(
+            routes
+                .lookup(&a, Some(&offers([8, 10, 12])))
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        assert!(routes.lookup(&a, Some(&offers([8, 10, 12, 0])))?.is_none());
         let replacement = routes
             .lookup(
                 &a,

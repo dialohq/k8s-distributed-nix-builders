@@ -2,7 +2,7 @@
   nix = assert pkgs.nixVersions.latest.version == "2.33.6";
     pkgs.nixVersions.nixComponents_2_33.overrideScope (_: prev: {
       nix-store = prev.nix-store.overrideAttrs (old: {
-        patches = (old.patches or []) ++ [./native/store-replay.patch];
+        patches = (old.patches or []) ++ [./native/store-replay.patch ./native/sqlite-wal.patch];
       });
     });
 in

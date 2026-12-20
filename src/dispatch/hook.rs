@@ -75,13 +75,57 @@ impl Settings {
         }
         Ok(settings)
     }
+
+    async fn wait<T>(
+        &self,
+        started: Instant,
+        last_output: Instant,
+        log: &mut impl Write,
+        task: impl Future<Output = T>,
+    ) -> Result<T> {
+        let message = tokio::select! {
+            biased;
+            _ = deadline(started, self.timeout) =>
+                format!("remote build timed out after {}s", self.timeout),
+            _ = deadline(last_output, self.max_silent_time) =>
+                format!("remote build timed out after {}s of silence", self.max_silent_time),
+            result = task => return Ok(result),
+        };
+        writeln!(log, "{message}")?;
+        bail!("{message}")
+    }
 }
 
-async fn propose(request: &BuildRequest) -> Result<(UnixStream, BuildEvent)> {
-    let mut channel = UnixStream::connect(SOCKET).await?;
+async fn propose(socket: &Path, request: &BuildRequest) -> Result<(UnixStream, BuildEvent)> {
+    let mut channel = UnixStream::connect(socket).await?;
     write_frame(&mut channel, request).await?;
     let event = read_frame(&mut channel).await?;
     Ok((channel, event))
+}
+
+async fn replacement(socket: &Path, job: &BuildRequest) -> Result<(UnixStream, u32)> {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let (channel, event) = propose(socket, job).await?;
+            match Kind::try_from(event.kind)? {
+                Kind::Reserved => {
+                    let target: u32 = std::str::from_utf8(&event.data)?.parse()?;
+                    ensure!(
+                        target != job.failed_target - 1,
+                        "replacement is the failed builder"
+                    );
+                    return Ok((channel, target));
+                }
+                Kind::Postpone => {
+                    drop(channel);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                _ => bail!("no independent builder available"),
+            }
+        }
+    })
+    .await
+    .context("replacement capacity unavailable after 30s")?
 }
 
 async fn deadline(start: Instant, seconds: u64) {
@@ -112,18 +156,9 @@ async fn remote(
     let started = Instant::now();
     let mut last_output = started;
     loop {
-        let next = tokio::select! {
-            biased;
-            _ = deadline(started, settings.timeout) => {
-                writeln!(log, "remote build timed out after {}s", settings.timeout)?;
-                bail!("remote build timed out for {}", job.drv);
-            }
-            _ = deadline(last_output, settings.max_silent_time) => {
-                writeln!(log, "remote build timed out after {}s of silence", settings.max_silent_time)?;
-                bail!("remote build timed out for {}", job.drv);
-            }
-            event = read_frame(&mut channel) => event,
-        };
+        let next = settings
+            .wait(started, last_output, &mut log, read_frame(&mut channel))
+            .await?;
         let event: BuildEvent = match next {
             Ok(event) => event,
             Err(error) if error.downcast_ref::<io::Error>().is_some() => {
@@ -141,13 +176,17 @@ async fn remote(
                 job.failed_target = host + 1;
                 job.willing = false;
                 job.local_slots = 0;
-                let (replacement, event) = timeout(Duration::from_secs(3), propose(&job)).await??;
-                ensure!(
-                    event.kind == Kind::Reserved as i32,
-                    "no replacement for builder-{host}"
-                );
-                let next: u32 = std::str::from_utf8(&event.data)?.parse()?;
-                ensure!(next != host, "replacement is the failed builder");
+                let (replacement, next) = settings
+                    .wait(
+                        started,
+                        last_output,
+                        &mut log,
+                        replacement(Path::new(SOCKET), &job),
+                    )
+                    .await?
+                    .inspect_err(|e| {
+                        let _ = writeln!(log, "could not replace builder-{host}: {e:#}");
+                    })?;
                 writeln!(
                     log,
                     "builder-{host} interrupted, retrying on builder-{next}"
@@ -207,7 +246,7 @@ pub async fn run() -> Result<()> {
             worker: unsafe { libc::getppid() } as u32,
             failed_target: 0,
         };
-        let decision = timeout(Duration::from_secs(3), propose(&request)).await;
+        let decision = timeout(Duration::from_secs(3), propose(Path::new(SOCKET), &request)).await;
         let Ok(Ok((channel, event))) = decision else {
             eprintln!("builder pool unavailable, using local Nix");
             eprintln!("# decline-permanently");
@@ -237,6 +276,53 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::broker::event;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn recovery_waits_for_capacity_without_resubmitting_the_build() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("broker.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let job = BuildRequest {
+            drv: "wait-for-spare.drv".into(),
+            failed_target: 2,
+            ..Default::default()
+        };
+        let broker = async {
+            for reply in [event(Kind::Postpone, []), event(Kind::Reserved, b"0")] {
+                let (mut client, _) = listener.accept().await?;
+                assert_eq!(read_frame::<BuildRequest>(&mut client).await?, job);
+                write_frame(&mut client, &reply).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (_, (_, host)) = tokio::try_join!(broker, replacement(&socket, &job))?;
+        assert_eq!(host, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_respects_the_original_build_deadlines() -> Result<()> {
+        for (total, silent) in [(1, 0), (0, 1)] {
+            let settings = Settings {
+                timeout: total,
+                max_silent_time: silent,
+                ..Default::default()
+            };
+            let started = Instant::now() - Duration::from_secs(2);
+            let mut log = Vec::new();
+            let result = timeout(
+                Duration::from_secs(1),
+                settings.wait(started, started, &mut log, std::future::pending::<()>()),
+            )
+            .await?;
+            assert!(result.is_err());
+            assert!(String::from_utf8(log)?.contains("remote build timed out"));
+        }
+        Ok(())
+    }
+
     fn field(value: &[u8]) -> Vec<u8> {
         let mut result = (value.len() as u64).to_le_bytes().to_vec();
         result.extend_from_slice(value);

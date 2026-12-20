@@ -9,7 +9,7 @@ nodes meet the [kernel and storage requirements](#requirements-and-current-bound
 
 ```sh
 helm upgrade --install nix-builders \
-  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.20 \
+  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.21 \
   --namespace nix-builders --create-namespace \
   --set store.storageClass=YOUR_BLOCK_STORAGE_CLASS \
   --set builders.storageClass=YOUR_BLOCK_STORAGE_CLASS
@@ -76,10 +76,12 @@ custom machine list.
 
 Before acceptance, an unavailable coordinator leaves the job with Nix.
 After acceptance, each caller has its own timeout and cancellation scope.
-The last subscriber leaving cancels the worker cgroup. An interrupted worker
-can be replaced once if a separate ready peer can take over. A derivation
-failure is returned directly. Assignments are in memory. A partition or
-coordinator restart can cause duplicate work.
+The last subscriber leaving cancels the worker cgroup. If a worker crashes,
+the hook tries one replacement on a separate peer that holds no subscriber
+locks for that derivation. It can wait up to 30 seconds for spare capacity,
+within the original build and silence timeouts. Derivation errors and OOM
+kills return directly. Assignments are in memory. A partition or coordinator
+restart can cause duplicate work.
 
 ### Job budgets
 
