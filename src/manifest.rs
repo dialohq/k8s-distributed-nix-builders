@@ -7,14 +7,15 @@ use std::{
     path::Path,
 };
 
+/// Field order must match sorted JSON keys for persisted batch IDs.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
-    pub version: u64,
-    pub roots: Vec<String>,
     pub paths: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub realisations: BTreeMap<String, Value>,
+    pub roots: Vec<String>,
+    pub version: u64,
 }
 pub fn realisation_path(value: &Value) -> Result<String> {
     let path = format!(
@@ -106,11 +107,7 @@ impl Manifest {
         Ok(())
     }
     pub fn id(&self) -> Result<String> {
-        // Value's map uses sorted keys, independent of input JSON key ordering.
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&serde_json::to_value(self)?)?)
-        ))
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
     }
 
     pub fn realisation_closure(&self, ids: &[String]) -> Result<Self> {

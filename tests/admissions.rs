@@ -93,6 +93,7 @@ fn corrupt_index_data_fail_closed() -> Result<()> {
     let connection = rusqlite::Connection::open(temp.path().join("admissions.sqlite"))?;
     connection.execute("UPDATE paths SET kind='local'", [])?;
     ensure!(db.get(&id).is_err());
+    ensure!(db.for_each(|_| Ok(())).is_err());
     connection.execute("PRAGMA user_version=2", [])?;
     ensure!(Admissions::open(temp.path()).is_err());
     Ok(())
@@ -114,6 +115,7 @@ fn relocation_updates_overlapping_batches_without_rewriting_them() -> Result<()>
         connection.query_row("SELECT plan FROM batches WHERE id=?1", [&id], |r| r.get(0))?;
     connection.execute("UPDATE paths SET kind='mount-dir'", [])?;
     ensure!(db.get(&id).is_err());
+    ensure!(db.for_each(|_| Ok(())).is_err());
     connection.execute("UPDATE paths SET kind='local'", [])?;
     let path = first.plan.keys().next().unwrap();
     let changes = BTreeMap::from([(path.clone(), Kind::MountDir)]);
