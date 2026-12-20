@@ -2,6 +2,7 @@
 mod capacity;
 mod headroom;
 mod plan;
+pub(crate) use capacity::estimate;
 
 use anyhow::{Context, Result, bail, ensure};
 use capacity::Request;

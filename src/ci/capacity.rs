@@ -69,6 +69,33 @@ impl Request {
     }
 }
 
+fn estimate_room(room: Room) -> (u32, u32, bool) {
+    let defaults = super::Config::default();
+    let base = defaults.eval_memory_mib * headroom::MIB;
+    let request = Request::Evaluate {
+        ceiling: defaults.workers,
+        base,
+    };
+    let Some(grant) = request.grant(room, &Booked::default()) else {
+        return (room.idle as u32, 0, false);
+    };
+    let evaluator = Booked {
+        bytes: base + grant.count as u64 * PER_WORKER,
+        cpus: grant.count,
+        ..Default::default()
+    };
+    let build = Request::Build { single_core: false };
+    (
+        room.idle as u32,
+        grant.count as u32,
+        build.grant(room, &evaluator).is_some(),
+    )
+}
+
+pub(crate) fn estimate() -> Result<(u32, u32, bool)> {
+    Ok(estimate_room(headroom::sample(None)?))
+}
+
 fn directory() -> Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let dir = env::var_os("DISTRIBUTED_NIX_CAPACITY_DIR")
@@ -297,6 +324,43 @@ mod tests {
         ceiling: 6,
         base: 8 * GIB + GIB / 2,
     };
+
+    #[test]
+    fn placement_uses_the_same_evaluation_and_build_limits() {
+        assert_eq!(estimate_room(ROOM), (12, 6, true));
+        assert_eq!(estimate_room(Room { idle: 5, ..ROOM }), (5, 5, true));
+        assert_eq!(
+            estimate_room(Room {
+                memory: 10 * GIB,
+                idle: 9,
+                ..ROOM
+            }),
+            (9, 6, false)
+        );
+        assert_eq!(
+            estimate_room(Room {
+                cpus: 4,
+                idle: 4,
+                ..ROOM
+            }),
+            (4, 4, false)
+        );
+        assert_eq!(
+            estimate_room(Room {
+                memory: 8 * GIB,
+                ..ROOM
+            }),
+            (12, 0, false)
+        );
+        assert_eq!(
+            estimate_room(Room {
+                pressure: 1.0,
+                ..ROOM
+            }),
+            (12, 0, false)
+        );
+        assert_eq!(estimate_room(Room { idle: 0, ..ROOM }), (0, 0, false));
+    }
 
     #[test]
     fn memory_pressure_and_cpu_ceilings() {
