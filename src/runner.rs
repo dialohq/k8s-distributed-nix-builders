@@ -9,6 +9,7 @@ use runner_pool_server::{RunnerPool, RunnerPoolServer};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
@@ -17,6 +18,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -231,6 +233,55 @@ fn phase(cgroup: &Path, id: &str) -> Phase {
     phase
 }
 
+fn busy_jobs(runtime: &Runtime, active: &mut BTreeSet<String>) -> Result<()> {
+    for entry in fs::read_dir(&runtime.cgroup)? {
+        let name = entry?.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_prefix("arc-")) else {
+            continue;
+        };
+        if valid_id(id) && matches!(phase(&runtime.cgroup, id), Phase::Busy) {
+            active.insert(id.to_owned());
+        }
+    }
+    // The listener reports completion after the worker exits. Wait for attachment cleanup.
+    active.retain(|id| {
+        runtime.cgroup.join(format!("arc-{id}")).exists() || runtime.work.join(id).exists()
+    });
+    Ok(())
+}
+
+async fn wait_for_jobs(runtime: &Runtime, quiet: Duration) -> Result<()> {
+    use tokio::time::{Instant, sleep};
+    let mut active = BTreeSet::new();
+    let mut idle = None;
+    loop {
+        busy_jobs(runtime, &mut active)?;
+        if active.is_empty() {
+            if idle.get_or_insert_with(Instant::now).elapsed() >= quiet {
+                return Ok(());
+            }
+        } else {
+            idle = None;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+}
+
+pub(crate) async fn drain(limit: Duration) -> Result<()> {
+    if limit.is_zero() || !Path::new(CONFIG).try_exists()? {
+        return Ok(());
+    }
+    let runtime = serde_json::from_slice(&fs::read(CONFIG)?)?;
+    let wait = wait_for_jobs(&runtime, Duration::from_secs(2));
+    match tokio::time::timeout(limit, wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("ARC drain deadline reached after {limit:?}");
+            Ok(())
+        }
+    }
+}
+
 async fn roots(base: PathBuf, root: PathBuf, id: String) -> Result<crate::online::RootGroup> {
     tokio::task::spawn_blocking(move || crate::online::group(&base, &root, Some(&id))).await?
 }
@@ -429,6 +480,12 @@ impl RunnerPool for Service {
                     .await;
                 return;
             }
+            if service.poisoned.load(Ordering::Acquire) || !runtime.ready.is_file() {
+                let _ = sender
+                    .send(Err(Status::unavailable("builder not ready")))
+                    .await;
+                return;
+            }
             if let Err(error) = service.started(&claim.id) {
                 let _ = sender.send(Err(error)).await;
                 return;
@@ -606,6 +663,72 @@ mod tests {
         Ok((nodes, services, servers))
     }
 
+    fn runner_process(
+        name: &str,
+    ) -> Result<(
+        tokio::sync::oneshot::Receiver<libc::pid_t>,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    )> {
+        let (ready, pid) = tokio::sync::oneshot::channel();
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                ready.send(unsafe { libc::gettid() }).unwrap();
+                let _ = stop.recv();
+            })?;
+        Ok((pid, done, thread))
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_active_attachment_cleanup_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runtime = runtime(dir.path());
+        let (pid, done, worker) = runner_process("Runner.Worker")?;
+        let (listener, listening, thread) = runner_process("Runner.Listener")?;
+        let group = runtime.cgroup.join("arc-run");
+        let idle = runtime.cgroup.join("arc-standby");
+        let listener = listener.await?;
+        fs::create_dir_all(&group)?;
+        fs::create_dir(&idle)?;
+        fs::create_dir_all(runtime.work.join("run"))?;
+        fs::write(idle.join("cgroup.procs"), format!("{listener}\n"))?;
+        fs::write(
+            group.join("cgroup.procs"),
+            format!("{listener}\n{}\n", pid.await?),
+        )?;
+        let mut active = BTreeSet::new();
+        busy_jobs(&runtime, &mut active)?;
+        assert_eq!(active, BTreeSet::from(["run".into()]));
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                wait_for_jobs(&runtime, Duration::ZERO)
+            )
+            .await
+            .is_err()
+        );
+        drop(done);
+        worker.join().unwrap();
+        busy_jobs(&runtime, &mut active)?;
+        assert_eq!(active.len(), 1);
+        fs::remove_dir_all(group)?;
+        busy_jobs(&runtime, &mut active)?;
+        assert_eq!(active.len(), 1);
+        fs::remove_dir(runtime.work.join("run"))?;
+        busy_jobs(&runtime, &mut active)?;
+        assert!(active.is_empty());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_jobs(&runtime, Duration::ZERO),
+        )
+        .await??;
+        drop(listening);
+        thread.join().unwrap();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn replace_busy_listeners_in_their_own_pool() -> Result<()> {
         use crate::arc_client::choose;
@@ -625,18 +748,7 @@ mod tests {
             [other.0, a.0, b.0, c.0],
             [&nodes[0], &nodes[1], &nodes[2], &nodes[0]]
         );
-        let spawn = |name: &str| -> Result<_> {
-            let (ready, pid) = tokio::sync::oneshot::channel();
-            let (done, stop) = std::sync::mpsc::channel::<()>();
-            let thread = std::thread::Builder::new()
-                .name(name.into())
-                .spawn(move || {
-                    ready.send(unsafe { libc::gettid() }).unwrap();
-                    let _ = stop.recv();
-                })?;
-            Ok((pid, done, thread))
-        };
-        let (listener, listening, listener_thread) = spawn("Runner.Listener")?;
+        let (listener, listening, listener_thread) = runner_process("Runner.Listener")?;
         let listener = listener.await?;
         for (i, id) in [(0, "c"), (1, "a"), (2, "b")] {
             let group = dir.path().join(format!("{i}/no-cgroups/arc-{id}"));
@@ -649,7 +761,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let (pid, done, worker) = spawn("Runner.Worker")?;
+        let (pid, done, worker) = runner_process("Runner.Worker")?;
         fs::write(
             dir.path().join("0/no-cgroups/arc-c/cgroup.procs"),
             format!("{listener}\n{}\n", pid.await?),
@@ -823,6 +935,27 @@ mod tests {
             assert_eq!(
                 events.message().await.unwrap_err().code(),
                 tonic::Code::InvalidArgument
+            );
+            drop(service.slots.acquire().await?);
+            let (late, req) = request("test-token", "late");
+            let mut events = client.attach(req).await?.into_inner();
+            assert_eq!(events.message().await?.unwrap().kind, Kind::Reserved as i32);
+            fs::remove_file(&runtime.ready)?;
+            late.send(RunnerInput {
+                message: Some(runner_input::Message::Start(RunnerStart {
+                    jit_config: "YWJj".into(),
+                    user_agent: String::new(),
+                })),
+            })
+            .await?;
+            assert_eq!(
+                events.message().await.unwrap_err().code(),
+                tonic::Code::Unavailable
+            );
+            let (_input, req) = request("test-token", "closed");
+            assert_eq!(
+                client.attach(req).await.unwrap_err().code(),
+                tonic::Code::Unavailable
             );
             drop(service.slots.acquire().await?);
             assert!(!runtime.poison.exists());

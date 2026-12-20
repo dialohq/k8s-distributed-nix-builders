@@ -9,7 +9,7 @@ nodes meet the [kernel and storage requirements](#requirements-and-current-bound
 
 ```sh
 helm upgrade --install nix-builders \
-  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.13 \
+  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.14 \
   --namespace nix-builders --create-namespace \
   --set store.storageClass=YOUR_BLOCK_STORAGE_CLASS \
   --set builders.storageClass=YOUR_BLOCK_STORAGE_CLASS
@@ -50,6 +50,7 @@ The store pod serves NFSv4 using Linux kernel NFSD in its own network namespace 
 
 - Linux x86-64 nodes with kernel NFS client and server support (`nfs` and `nfsd` modules loaded; Linux 5.8 or newer), privileged pods, and mount namespace support. This is ordinary Kubernetes, but not compatible with a restricted Pod Security policy.
 - RWO PVCs backed by local/block POSIX filesystems such as ext4 or XFS. Kernel NFS requires an exportable filesystem; container overlay filesystems and NFS-backed metadata PVCs are unsuitable. Choose storage that fences old writers when moving a PVC.
+- For large unpacked sources, set `builders.ephemeralBuilds=true` to place Nix build directories on a disk-backed `emptyDir`. Set `builders.resources.requests.ephemeral-storage` for expected scratch use, including concurrent builds. Nix outputs, the database and ARC workspaces stay on the PVC. Pod replacement discards scratch files. Existing PVC scratch files stay hidden under the mount until this option is disabled.
 - Trusted builders and a trusted cluster network. RPC has bearer authentication; TLS is not implemented. The chart restricts incoming RPC/NFS to its pods when the CNI enforces NetworkPolicy. NFS uses AUTH_SYS.
 - Pool membership is chosen at installation and recorded on each PVC. Resizing an existing pool is deliberately rejected until a retirement protocol exists. Missing participants prevent GC. Do not force-delete a pod whose old process may still be running.
 - Roots acquired through a builder remain pinned for that pod's lifetime. Replacing the pod retires those pins after surviving leases close, while keeping its database and cache. This is conservative, not per-job reclamation.

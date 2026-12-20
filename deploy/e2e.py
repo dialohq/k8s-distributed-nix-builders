@@ -11,6 +11,8 @@ from coherence import check_recreated_path
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--namespace', default='nix-builders')
 parser.add_argument('--release', default='nix-builders')
+parser.add_argument('--ephemeral-builds', action='store_true')
+parser.add_argument('--drain', action='store_true')
 args = parser.parse_args()
 base = args.release + '-nix'
 store = base + '-store-0'
@@ -71,6 +73,39 @@ def replace(pod):
     eventually(renewed, timeout=300)
 
 
+def replace_with_worker(pod, marker):
+    worker = '''
+import json, sys, time
+from pathlib import Path
+config = json.loads(Path('/run/distributed-nix-arc.json').read_text())
+parent = Path(config['cgroup'])
+group = parent / 'arc-e2e'
+ready = Path(config['ready'])
+assert ready.exists()
+group.mkdir()
+(group / 'cgroup.procs').write_text('0')
+Path('/proc/self/comm').write_text('Runner.Worker')
+marker = Path(sys.argv[1])
+marker.write_text('busy')
+deadline = time.monotonic() + 60
+while ready.exists():
+    assert time.monotonic() < deadline
+    time.sleep(0.1)
+time.sleep(3)
+marker.write_text('finished')
+(parent / 'cgroup.procs').write_text('0')
+group.rmdir()
+'''
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        running = pool.submit(execute, pod, 'python3', '-c', worker, marker)
+        eventually(lambda: execute(pod, 'grep', '-qx', 'busy', marker), timeout=30)
+        replace(pod)
+        running.result()
+    execute(pod, 'grep', '-qx', 'finished', marker)
+    execute(pod, 'rm', marker)
+    passed('active_runner_drain')
+
+
 def build(pod, expression, no_build=False, barrier=None):
     flags = ['--max-jobs', '0'] if no_build else []
     if barrier:
@@ -118,8 +153,22 @@ assert eventually(lambda: build(builders[1], symlink_expression, no_build=True))
 symlink_target = execute(builders[1], 'readlink', symlink_output).stdout.strip()
 check_recreated_path(execute, store, builders[1])
 passed('recreated_path_native_admission')
-replace(builders[2])
+scratch = '/run/distributed-nix-builds'
+if args.ephemeral_builds:
+    assert execute(store, 'test', '-d', scratch, check=False).returncode != 0
+    for pod in builders:
+        stats = execute(pod, 'stat', '-c', '%d:%i %a', scratch, '/nix/var/nix/builds',
+                        '/srv/distributed-nix/worker/nix/var/nix/builds').stdout.splitlines()
+        assert len(stats) == 3 and len(set(stats)) == 1 and stats[0].endswith(' 755'), stats
+    execute(builders[2], 'touch', scratch + '/' + name)
+if args.drain:
+    replace_with_worker(builders[2], '/data/' + name + '-drain')
+else:
+    replace(builders[2])
 assert build(builders[2], plain, no_build=True) == output
+if args.ephemeral_builds:
+    assert execute(builders[2], 'test', '-e', scratch + '/' + name, check=False).returncode != 0
+    passed('ephemeral_build_directories')
 passed('builder_replacement')
 replace(store)
 assert execute(builders[1], 'cat', output + '/result').stdout.strip() == name
@@ -200,6 +249,8 @@ with concurrent.futures.ThreadPoolExecutor() as pool:
     # The build acknowledges startup, then blocks until this test releases it.
     execute(builders[1], 'bash', '-ec', 'read -r signal < "$1"; test "$signal" = ready', 'barrier', barrier + '/ready')
     try:
+        if args.ephemeral_builds:
+            assert execute(builders[1], 'find', scratch, '-mindepth', '2', '-name', 'build', '-type', 'd').stdout
         execute(store, 'distributed-nix', 'gc')
         assert not future.done(), 'build finished before its release barrier'
     finally:

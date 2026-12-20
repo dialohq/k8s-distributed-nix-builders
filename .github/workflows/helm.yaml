@@ -51,6 +51,7 @@ jobs:
             --set store.resources.requests.memory=256Mi --set builders.resources.requests.memory=256Mi \
             --set builders.image=ghcr.io/dialohq/k8s-distributed-nix-builders:"${RELEASE_VERSION}-arc" \
             --set store.storage=10Gi --set builders.storage=10Gi \
+            --set builders.ephemeralBuilds=true --set builders.drainSeconds=30 \
             --set gc.intervalSeconds=86400 --wait --timeout 15m
           helm test e2e --namespace nix-builders --logs
           expected_runner=$(nix eval --raw .#github-runner.version)
@@ -60,7 +61,7 @@ jobs:
           echo "ARC runner $actual_runner"
           test "$actual_runner" = "$expected_runner"
           python3 deploy/arc_smoke.py --namespace nix-builders --release e2e
-          python3 deploy/e2e.py --namespace nix-builders --release e2e
+          python3 deploy/e2e.py --namespace nix-builders --release e2e --ephemeral-builds --drain
       - name: Diagnose failure
         if: failure()
         run: |
