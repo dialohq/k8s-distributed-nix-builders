@@ -223,11 +223,22 @@ fn phase(cgroup: &Path, id: &str) -> Phase {
     phase_of(&pids)
 }
 
-pub(crate) fn listening(path: &Path) -> bool {
+pub(crate) fn listening(path: &Path, active: &mut BTreeSet<PathBuf>) -> bool {
+    if active.contains(path) {
+        return false;
+    }
     let Ok(pids) = fs::read_to_string(path.join("cgroup.procs")) else {
         return false;
     };
-    pids.lines().count() <= 2 && matches!(phase_of(&pids), Phase::Listening)
+    match phase_of(&pids) {
+        Phase::Busy => {
+            // An ephemeral listener reports completion after its worker exits.
+            active.insert(path.to_owned());
+            false
+        }
+        Phase::Listening => pids.lines().count() <= 2,
+        Phase::Starting => false,
+    }
 }
 
 fn phase_of(pids: &str) -> Phase {
@@ -696,6 +707,28 @@ mod tests {
                 let _ = stop.recv();
             })?;
         Ok((pid, done, thread))
+    }
+
+    #[tokio::test]
+    async fn completed_workers_do_not_return_to_standby() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let file = path.join("cgroup.procs");
+        let (pid, done, worker) = runner_process("Runner.Worker")?;
+        let (pid_listener, stop, listener) = runner_process("Runner.Listener")?;
+        let idle = format!("{}\n", pid_listener.await?);
+        let mut active = BTreeSet::new();
+        fs::write(&file, &idle)?;
+        assert!(listening(path, &mut active));
+        fs::write(&file, format!("{idle}1\n{}\n", pid.await?))?;
+        assert!(!listening(path, &mut active));
+        drop(done);
+        worker.join().unwrap();
+        fs::write(&file, &idle)?;
+        assert!(!listening(path, &mut active));
+        drop(stop);
+        listener.join().unwrap();
+        Ok(())
     }
 
     #[tokio::test]

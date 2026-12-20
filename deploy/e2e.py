@@ -190,6 +190,9 @@ try:
     assert high() > single * 0.7
     Path('/proc/self/comm').write_text('Runner.Worker')
     wait_for(lambda: value(fixture, 'cpu.weight') == 100 and high() < single * 0.7)
+    Path('/proc/self/comm').write_text('Runner.Listener')
+    (fixture / 'cpu.weight').write_text('50')
+    wait_for(lambda: value(fixture, 'cpu.weight') == 100 and high() < single * 0.7)
 finally:
     (service / 'cgroup.procs').write_text('0')
     fixture.rmdir()

@@ -2,6 +2,7 @@ use super::{JOBS, SERVICE};
 use crate::ci::headroom::{MIB, host_memory, memory_limit, number, reserve};
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
@@ -53,7 +54,8 @@ pub(super) fn start(mount: &Path, container: &Path) -> Result<PathBuf> {
         .take_while(|p| p.starts_with(mount))
         .map(Path::to_owned)
         .collect();
-    tick(&pool, &ancestors)?;
+    let mut active = BTreeSet::new();
+    tick(&pool, &ancestors, &mut active)?;
     let jobs = pool.clone();
     thread::Builder::new()
         .name("job-budgets".into())
@@ -61,7 +63,7 @@ pub(super) fn start(mount: &Path, container: &Path) -> Result<PathBuf> {
             let mut failed = false;
             loop {
                 thread::sleep(PERIOD);
-                match tick(&jobs, &ancestors) {
+                match tick(&jobs, &ancestors, &mut active) {
                     Err(err) => {
                         if !failed {
                             eprintln!("cannot update job budgets: {err:#}");
@@ -176,9 +178,9 @@ struct Job {
 }
 
 impl Job {
-    fn read(path: PathBuf) -> Result<Self> {
+    fn read(path: PathBuf, active: &mut BTreeSet<PathBuf>) -> Result<Self> {
         let used = resident(&path)?;
-        let idle = crate::runner::listening(&path);
+        let idle = crate::runner::listening(&path, active);
         Ok(Self { path, used, idle })
     }
 
@@ -218,7 +220,8 @@ fn removed(error: &anyhow::Error) -> bool {
         .is_some_and(|e| matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)))
 }
 
-fn tick(pool: &Path, ancestors: &[PathBuf]) -> Result<()> {
+fn tick(pool: &Path, ancestors: &[PathBuf], active: &mut BTreeSet<PathBuf>) -> Result<()> {
+    active.retain(|path| path.is_dir());
     let used = resident(pool)?;
     let budget = Budget::measure(used, ancestors)?;
     apply_max(pool, budget.max, used)?;
@@ -229,7 +232,7 @@ fn tick(pool: &Path, ancestors: &[PathBuf]) -> Result<()> {
         if !entry.file_name().as_encoded_bytes().starts_with(b"arc-") {
             continue;
         }
-        match Job::read(entry.path()) {
+        match Job::read(entry.path(), active) {
             Ok(job) => jobs.push(job),
             Err(error) if removed(&error) => continue,
             Err(error) => result = Err(error.context(format!("sample {}", entry.path().display()))),
@@ -265,13 +268,15 @@ mod tests {
             fs::write(dir.join("cpu.weight"), "1")?;
         }
         fs::write(bad.join("memory.high"), "invalid")?;
-        let error = tick(pool, &[]).unwrap_err();
+        let mut active = BTreeSet::from([pool.join("arc-removed")]);
+        let error = tick(pool, &[], &mut active).unwrap_err();
+        assert!(active.is_empty());
         assert!(format!("{error:#}").contains("arc-bad"));
         assert!(setting(&good, "memory.high")? < u64::MAX);
         assert!(setting(&good, "memory.max")? < u64::MAX);
         assert_eq!(setting(&good, "cpu.weight")?, 100);
         fs::write(bad.join("memory.high"), "max")?;
-        tick(pool, &[])?;
+        tick(pool, &[], &mut active)?;
         assert!(setting(&bad, "memory.high")? < u64::MAX);
         Ok(())
     }

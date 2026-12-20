@@ -93,6 +93,8 @@ usage of its ancestors. It leaves one eighth of RAM free, up to 5 GiB.
 Active jobs keep their resident memory and share the remaining space.
 When the free reserve falls short, the controller reduces soft budgets in
 proportion to resident use. Idle listeners keep 128 MiB of extra room.
+After a worker starts, its runner retains an active share through cleanup.
+The next sample redistributes that share when the job cgroup disappears.
 The kernel can throttle a job above its soft budget. The pool and individual
 jobs also have hard ceilings with half the reserve. The controller gives
 existing allocations room to contract when another workload grows.
