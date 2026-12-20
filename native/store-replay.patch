@@ -10,7 +10,12 @@
              )");
          state->stmts->AddRealisationReference.create(
              state->db,
-@@ -635,9 +634,12 @@
+@@ -631,13 +630,19 @@
+     experimentalFeatureSettings.require(Xp::CaDerivations);
+     retrySQLite<void>([&]() {
+         auto state(_state->lock());
++        SQLiteTxn txn(state->db);
+         if (auto oldR = queryRealisation_(*state, info.id)) {
              if (info.isCompatibleWith(*oldR)) {
                  auto combinedSignatures = oldR->signatures;
                  combinedSignatures.insert(info.signatures.begin(), info.signatures.end());
@@ -21,8 +26,16 @@
 +                    state->stmts->UpdateRealisedOutput
 +                        .use()(concatStringsSep(" ", combinedSignatures))(info.id.strHash())(info.id.outputName)
 +                        .exec();
-+                if (!oldR->dependentRealisations.empty())
++                if (!oldR->dependentRealisations.empty()) {
++                    txn.commit();
 +                    return;
++                }
              } else {
                  throw Error(
                      "Trying to register a realisation of '%s', but we already "
+@@ -674,4 +679,5 @@
+                 .exec();
+         }
++        txn.commit();
+     });
+ }
