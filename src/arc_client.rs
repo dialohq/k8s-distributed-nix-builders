@@ -4,9 +4,8 @@ use crate::online_rpc::{
     wire::{runner_pool_client::RunnerPoolClient, *},
 };
 use anyhow::{Context, Result};
-use futures_util::future::join_all;
 use serde::Deserialize;
-use std::{cmp::Reverse, fs, io::Write, path::PathBuf, time::Duration};
+use std::{fs, io::Write, path::PathBuf, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
@@ -16,9 +15,14 @@ use tonic::{Request, Status, transport::Endpoint};
 
 type Reservation = (mpsc::Sender<RunnerInput>, tonic::Streaming<RunnerEvent>);
 type Token = tonic::metadata::MetadataValue<tonic::metadata::Ascii>;
-const STANDBY_RECHECK: Duration = Duration::from_millis(1500);
 
-async fn client(address: &str) -> Result<RunnerPoolClient<tonic::transport::Channel>, Status> {
+async fn reserve(
+    address: &str,
+    id: &str,
+    pool: &str,
+    token: Token,
+    max_attached: u64,
+) -> Result<Reservation, Status> {
     let endpoint = Endpoint::from_shared(format!("http://{address}"))
         .map_err(|e| Status::invalid_argument(e.to_string()))?
         .connect_timeout(Duration::from_secs(5))
@@ -29,17 +33,7 @@ async fn client(address: &str) -> Result<RunnerPoolClient<tonic::transport::Chan
         .connect()
         .await
         .map_err(|e| Status::unavailable(e.to_string()))?;
-    Ok(RunnerPoolClient::new(channel))
-}
-
-async fn reserve(
-    address: &str,
-    id: &str,
-    pool: &str,
-    token: Token,
-    max_attached: u64,
-) -> Result<Reservation, Status> {
-    let mut client = client(address).await?;
+    let mut client = RunnerPoolClient::new(channel);
     let (sender, receiver) = mpsc::channel(2);
     sender
         .try_send(RunnerInput {
@@ -63,124 +57,6 @@ async fn reserve(
         ));
     }
     Ok((sender, response))
-}
-
-fn ci_score(hint: &RunnerCapacity) -> u64 {
-    let stages = if hint.concurrent_build { 2 } else { 1 };
-    u64::from(hint.workers) * stages
-}
-
-fn preference(hint: &RunnerCapacity) -> (u64, Reverse<u64>, u32) {
-    (ci_score(hint), Reverse(hint.attached), hint.idle)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Placement {
-    Ci,
-    AvoidCi,
-}
-
-impl Placement {
-    fn parse(value: &str) -> Result<Option<Self>> {
-        match value {
-            "spread" => Ok(None),
-            "ci" => Ok(Some(Self::Ci)),
-            "avoid-ci" => Ok(Some(Self::AvoidCi)),
-            _ => anyhow::bail!("DISTRIBUTED_NIX_RUNNER_PLACEMENT must be spread, ci or avoid-ci"),
-        }
-    }
-
-    fn rank(self, options: &mut [(&str, RunnerCapacity)]) {
-        options.sort_by_key(|(_, hint)| Reverse(preference(hint)));
-        if self == Self::AvoidCi
-            && let Some((_, others)) = options.split_first_mut()
-        {
-            others.sort_by_key(|(_, hint)| (Reverse(hint.idle), hint.attached));
-            options.rotate_left(1);
-        }
-    }
-}
-
-async fn sample_ci<'a>(
-    nodes: &'a [String],
-    token: &Token,
-    budget: Duration,
-) -> Vec<(&'a str, RunnerCapacity)> {
-    let probes = nodes.iter().map(|address| async move {
-        let probe = async {
-            let mut request = Request::new(Empty {});
-            request
-                .metadata_mut()
-                .insert("authorization", token.clone());
-            client(address).await?.capacity(request).await
-        };
-        let hint = tokio::time::timeout(budget, probe)
-            .await
-            .ok()?
-            .ok()?
-            .into_inner();
-        (hint.workers > 0).then_some((address.as_str(), hint))
-    });
-    join_all(probes).await.into_iter().flatten().collect()
-}
-
-pub(crate) async fn reserve_preferred<'a>(
-    mut sample: impl AsyncFnMut() -> Vec<(&'a str, RunnerCapacity)>,
-    placement: Placement,
-    id: &str,
-    pool: &str,
-    token: &Token,
-    budget: Duration,
-) -> Option<(&'a str, Reservation)> {
-    let mut resample = true;
-    'measure: loop {
-        let mut options = sample().await;
-        placement.rank(&mut options);
-        let count = options.len();
-        let deadline = tokio::time::Instant::now() + budget;
-        let mut standby = None;
-        for (index, (address, hint)) in options.into_iter().enumerate() {
-            let priority = match placement {
-                Placement::Ci => ci_score(&hint),
-                Placement::AvoidCi => u64::from(index + 1 < count),
-            };
-            if standby.is_some_and(|score| score > priority) {
-                resample = false;
-                eprintln!("Rechecking CI capacity after a standby conflict");
-                tokio::time::sleep(STANDBY_RECHECK).await;
-                continue 'measure;
-            }
-            let claim = reserve(
-                address,
-                id,
-                pool,
-                token.clone(),
-                hint.attached.saturating_add(1),
-            );
-            match tokio::time::timeout_at(deadline, claim).await {
-                Ok(Ok(slot)) => {
-                    let label = match placement {
-                        Placement::Ci => "CI",
-                        Placement::AvoidCi => "Avoid-CI",
-                    };
-                    eprintln!(
-                        "{label} placement: {} idle CPUs, {} evaluation workers, concurrent build: {}",
-                        hint.idle, hint.workers, hint.concurrent_build
-                    );
-                    return Some((address, slot));
-                }
-                Ok(Err(status)) if resample && is_standby(&status) => {
-                    standby = Some(priority);
-                }
-                _ => {}
-            }
-        }
-        return None;
-    }
-}
-
-fn is_standby(status: &Status) -> bool {
-    status.code() == tonic::Code::Aborted && status.metadata().contains_key(crate::runner::STANDBY)
 }
 
 pub(crate) async fn choose<'a>(
@@ -218,7 +94,7 @@ pub(crate) async fn choose<'a>(
             match result {
                 Ok(slot) => return Ok(Some((address, slot))),
                 Err(status) if status.code() == tonic::Code::Aborted && limit != 0 => {
-                    all_standby &= is_standby(&status);
+                    all_standby &= status.metadata().contains_key(crate::runner::STANDBY);
                     let hint = status
                         .metadata()
                         .get(crate::runner::NEXT_LIMIT)
@@ -245,7 +121,7 @@ pub(crate) async fn choose<'a>(
         // ARC can request a replacement before the assigned listener spawns Runner.Worker.
         if resample && all_standby && next.len() == nodes.len() && started.elapsed() < budget {
             resample = false;
-            tokio::time::sleep(STANDBY_RECHECK).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             started = tokio::time::Instant::now();
             limit = 1;
         } else if next.len() <= 1 || next_limit == u64::MAX || started.elapsed() >= budget {
@@ -284,12 +160,7 @@ pub async fn run() -> Result<i32> {
     config.validate()?;
     let token: Token = format!("Bearer {}", config.token()?).parse()?;
     let id = std::env::var("DISTRIBUTED_NIX_POD_UID")?;
-    let pool = std::env::var("DISTRIBUTED_NIX_RUNNER_POOL").unwrap_or_default();
-    let placement = match std::env::var("DISTRIBUTED_NIX_RUNNER_PLACEMENT") {
-        Ok(value) => Placement::parse(&value)?,
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => return Err(e.into()),
-    };
+    let scale_set = std::env::var("DISTRIBUTED_NIX_RUNNER_POOL").unwrap_or_default();
     let jit = std::env::var("ACTIONS_RUNNER_INPUT_JITCONFIG")
         .context("ARC did not supply JIT configuration")?;
     let agent = std::env::var("GITHUB_ACTIONS_RUNNER_EXTRA_USER_AGENT").unwrap_or_default();
@@ -309,21 +180,9 @@ pub async fn run() -> Result<i32> {
     let mut last_wait = Vec::new();
     loop {
         let mut waiting = Vec::new();
-        let find = async {
-            if let Some(placement) = placement.filter(|_| config.nodes.len() > 1) {
-                let budget = Duration::from_millis(350);
-                let probe = || sample_ci(&config.nodes, &token, budget);
-                if let Some(slot) =
-                    reserve_preferred(probe, placement, &id, &pool, &token, budget).await
-                {
-                    return Ok(Some(slot));
-                }
-            }
-            choose(&config.nodes, &id, &pool, &token, &mut waiting).await
-        };
         let reservation = tokio::select! {
             _ = &mut stopping => return Ok(143),
-            result = find => result?,
+            result = choose(&config.nodes, &id, &scale_set, &token, &mut waiting) => result?,
         };
         if let Some((address, (sender, mut response))) = reservation {
             sender
@@ -353,66 +212,5 @@ pub async fn run() -> Result<i32> {
             last_wait = waiting;
         }
         tokio::select! { _ = &mut stopping => return Ok(143), _ = tokio::time::sleep(Duration::from_secs(1)) => () }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn placement_is_explicit() {
-        assert_eq!(Placement::parse("spread").unwrap(), None);
-        assert_eq!(Placement::parse("ci").unwrap(), Some(Placement::Ci));
-        assert_eq!(
-            Placement::parse("avoid-ci").unwrap(),
-            Some(Placement::AvoidCi)
-        );
-        assert!(Placement::parse("unknown").is_err());
-    }
-
-    #[test]
-    fn avoid_ci_moves_only_the_preferred_builder_to_the_end() {
-        let hint = |idle, workers, concurrent_build| RunnerCapacity {
-            idle,
-            workers,
-            concurrent_build,
-            attached: 0,
-        };
-        let mut options = [
-            ("small", hint(2, 2, true)),
-            ("busy", hint(4, 4, true)),
-            ("large", hint(8, 6, true)),
-            ("limited-memory", hint(9, 6, false)),
-        ];
-        Placement::AvoidCi.rank(&mut options);
-        assert_eq!(
-            options.each_ref().map(|x| x.0),
-            ["limited-memory", "busy", "small", "large"]
-        );
-        Placement::Ci.rank(&mut options);
-        assert_eq!(
-            options.each_ref().map(|x| x.0),
-            ["large", "busy", "limited-memory", "small"]
-        );
-        Placement::AvoidCi.rank(&mut options[..1]);
-        assert_eq!(options[0].0, "large");
-        Placement::AvoidCi.rank(&mut []);
-    }
-
-    #[test]
-    fn prefers_parallel_work_but_accounts_for_busy_cpus_and_attachments() {
-        let score = |idle, workers, concurrent_build, attached| {
-            preference(&RunnerCapacity {
-                idle,
-                workers,
-                concurrent_build,
-                attached,
-            })
-        };
-        assert!(score(5, 5, true, 1) > score(9, 6, false, 1));
-        assert!(score(9, 6, false, 1) > score(2, 2, true, 0));
-        assert!(score(6, 6, true, 0) > score(12, 6, true, 1));
-        assert!(score(12, 6, true, 1) > score(6, 6, true, 1));
     }
 }
