@@ -16,9 +16,12 @@ Set `DISTRIBUTED_NIX_RUNNER_POOL` on each ARC client to its scale set
 name (up to 64 letters, digits or hyphens). With a pool name, builders
 prefer fewer waiting listeners for the same pool, then fewer attachments
 overall. Without it they count all attachments. A runner counts as waiting
-until `Runner.Worker` is visible in its cgroup. Missing process information
-only affects the preference. GitHub assigns work to listeners, and each
-job samples resources when it starts.
+until `Runner.Worker` is visible in its cgroup. ARC can request a replacement
+before the worker starts. If every builder reports a listening runner in
+that pool, the client checks once more after 1.5 seconds before choosing
+where to place the extra listener. Missing process information only affects
+the preference. GitHub assigns work to listeners, and each job samples
+resources when it starts.
 
 Additional ARC pods wait for capacity. Size ARC's maximum runner count against
 `builders.replicas * builders.runnerSlots`; attachment pods do not add capacity.
@@ -100,6 +103,8 @@ Other workloads, including VMs on the host, affect these measurements.
 - Leave one eighth of RAM free up to 5 GiB and pause at 1% full memory PSI
   over ten seconds. Allow 2 GiB per build job. Each evaluator reserves its
   configured base plus 256 MiB per worker, less the RSS already measured.
+- Queued builds take available capacity in arrival order. Local hits can
+  still complete immediately. Canceling a build releases its queue position.
 - Clients share file locks under `/tmp/distributed-nix-ci-<uid>`. A new
   reservation counts against idle CPU for its first second. The kernel
   releases locks on exit. The next client removes stale reservations.

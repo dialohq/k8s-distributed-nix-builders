@@ -70,10 +70,12 @@ pub(crate) async fn choose<'a>(
     let mut slow = Vec::new();
     let mut limit = if candidates.len() == 1 { 0 } else { 1 };
     let budget = Duration::from_millis(250);
-    let started = tokio::time::Instant::now();
+    let mut started = tokio::time::Instant::now();
+    let mut resample = true;
     while !candidates.is_empty() {
         let mut next = Vec::new();
         let mut next_limit = u64::MAX;
+        let mut all_standby = true;
         let timeout = if limit == 0 {
             Duration::from_secs(5)
         } else {
@@ -92,6 +94,7 @@ pub(crate) async fn choose<'a>(
             match result {
                 Ok(slot) => return Ok(Some((address, slot))),
                 Err(status) if status.code() == tonic::Code::Aborted && limit != 0 => {
+                    all_standby &= status.metadata().contains_key(crate::runner::STANDBY);
                     let hint = status
                         .metadata()
                         .get(crate::runner::NEXT_LIMIT)
@@ -115,7 +118,13 @@ pub(crate) async fn choose<'a>(
                 Err(status) => return Err(status.into()),
             }
         }
-        if next.len() <= 1 || next_limit == u64::MAX || started.elapsed() >= budget {
+        // ARC can request a replacement before the assigned listener spawns Runner.Worker.
+        if resample && all_standby && next.len() == nodes.len() && started.elapsed() < budget {
+            resample = false;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            started = tokio::time::Instant::now();
+            limit = 1;
+        } else if next.len() <= 1 || next_limit == u64::MAX || started.elapsed() >= budget {
             next.append(&mut slow);
             limit = 0;
         } else {

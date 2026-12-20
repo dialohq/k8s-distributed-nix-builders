@@ -30,6 +30,7 @@ use tonic::{Request, Response, Status};
 
 const CONFIG: &str = "/run/distributed-nix-arc.json";
 pub(crate) const NEXT_LIMIT: &str = "x-runner-next-limit";
+pub(crate) const STANDBY: &str = "x-runner-standby";
 pub const POISON: &str = "/run/distributed-nix-runner-poisoned";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -127,10 +128,19 @@ impl Service {
         }
         listeners.retain(|entry| entry.strong_count() > 0);
         if claim.max_attached != 0 {
+            let mut standby = false;
             let waiting = listeners
                 .iter()
                 .filter_map(Weak::upgrade)
-                .filter(|other| other.pool == claim.pool && !running(&runtime.cgroup, &other.id))
+                .filter(|other| other.pool == claim.pool)
+                .filter(|other| match phase(&runtime.cgroup, &other.id) {
+                    Phase::Busy => false,
+                    Phase::Starting => true,
+                    Phase::Listening => {
+                        standby = true;
+                        true
+                    }
+                })
                 .count();
             let attached = runtime.slots - available;
             let score = waiting
@@ -141,6 +151,9 @@ impl Service {
                 status
                     .metadata_mut()
                     .insert(NEXT_LIMIT, score.saturating_add(1).into());
+                if standby {
+                    status.metadata_mut().insert(STANDBY, 1_u64.into());
+                }
                 return Err(status);
             }
         }
@@ -195,16 +208,27 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn running(cgroup: &Path, id: &str) -> bool {
+enum Phase {
+    Starting,
+    Listening,
+    Busy,
+}
+
+fn phase(cgroup: &Path, id: &str) -> Phase {
     let Ok(pids) = fs::read_to_string(cgroup.join(format!("arc-{id}/cgroup.procs"))) else {
-        return false;
+        return Phase::Starting;
     };
-    pids.lines()
-        .filter_map(|s| s.parse::<u32>().ok())
-        .any(|pid| {
-            fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|name| name.trim_end() == "Runner.Worker")
-        })
+    let mut phase = Phase::Starting;
+    for pid in pids.lines().filter_map(|s| s.parse::<u32>().ok()) {
+        if let Ok(name) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+            match name.trim_end() {
+                "Runner.Worker" => return Phase::Busy,
+                "Runner.Listener" => phase = Phase::Listening,
+                _ => {}
+            }
+        }
+    }
+    phase
 }
 
 async fn roots(base: PathBuf, root: PathBuf, id: String) -> Result<crate::online::RootGroup> {
@@ -601,21 +625,41 @@ mod tests {
             [other.0, a.0, b.0, c.0],
             [&nodes[0], &nodes[1], &nodes[2], &nodes[0]]
         );
-        let (ready, pid) = tokio::sync::oneshot::channel();
-        let (done, stop) = std::sync::mpsc::channel::<()>();
-        let worker = std::thread::Builder::new()
-            .name("Runner.Worker".into())
-            .spawn(move || {
-                ready.send(unsafe { libc::gettid() }).unwrap();
-                let _ = stop.recv();
-            })?;
-        let group = dir.path().join("0/no-cgroups/arc-c");
-        fs::create_dir_all(&group)?;
-        fs::write(group.join("cgroup.procs"), format!("{}\n", pid.await?))?;
-        let replacement = reserve("new", "first").await?;
+        let spawn = |name: &str| -> Result<_> {
+            let (ready, pid) = tokio::sync::oneshot::channel();
+            let (done, stop) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    ready.send(unsafe { libc::gettid() }).unwrap();
+                    let _ = stop.recv();
+                })?;
+            Ok((pid, done, thread))
+        };
+        let (listener, listening, listener_thread) = spawn("Runner.Listener")?;
+        let listener = listener.await?;
+        for (i, id) in [(0, "c"), (1, "a"), (2, "b")] {
+            let group = dir.path().join(format!("{i}/no-cgroups/arc-{id}"));
+            fs::create_dir_all(&group)?;
+            fs::write(group.join("cgroup.procs"), format!("{listener}\n"))?;
+        }
+        let mut pending = std::pin::pin!(reserve("new", "first"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut pending)
+                .await
+                .is_err()
+        );
+        let (pid, done, worker) = spawn("Runner.Worker")?;
+        fs::write(
+            dir.path().join("0/no-cgroups/arc-c/cgroup.procs"),
+            format!("{listener}\n{}\n", pid.await?),
+        )?;
+        let replacement =
+            tokio::time::timeout(std::time::Duration::from_secs(3), pending).await??;
         assert_eq!(replacement.0, nodes[0]);
-        drop(done);
+        drop((done, listening));
         worker.join().unwrap();
+        listener_thread.join().unwrap();
         for server in servers {
             server.abort();
         }
