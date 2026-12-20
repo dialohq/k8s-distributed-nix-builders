@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import json
+import re
 import subprocess
 import time
 import uuid
@@ -125,28 +126,41 @@ def expression(name, ca=False, barrier=False, before=""):
     }''' % (name, "echo ready > /run/e2e-barrier/ready; read release < /run/e2e-barrier/release;" if barrier else before, name, ' __contentAddressed = true; outputHashMode = "recursive"; outputHashAlgo = "sha256";' if ca else '')
 
 
-def scheduled_builds(name):
-    command = ('nix', 'build', '--no-link', '--print-out-paths', '--impure',
-               '--option', 'substituters', '', '--max-jobs', '0', '-L')
+def build_burst(name, command, local_jobs):
     names = [name + '-' + str(i) for i in range(4)]
-    expressions = {n: expression(n, before="sleep 1;") for n in names}
+    expressions = {n: expression(n, before="echo EXEC-$(date +%s%N) >&2; sleep 1;") for n in names}
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        jobs = {n: [pool.submit(execute, pod, *command, '--expr', expr) for pod in builders]
+        jobs = {n: [pool.submit(execute, pod, *command, '--max-jobs', str(local_jobs), '--expr', expr)
+                    for pod in builders]
                 for n, expr in expressions.items()}
-    logs = [kubectl('logs', pod).stdout for pod in builders]
+    if not local_jobs:
+        logs = [kubectl('logs', pod).stdout for pod in builders]
     for n, futures in jobs.items():
         results = [job.result() for job in futures]
         outputs = {job.stdout.strip() for job in results}
         assert len(outputs) == 1, outputs
         result = outputs.pop()
-        assert any("on 'builder-" in job.stderr for job in results), results
+        if not local_jobs:
+            assert any("on 'builder-" in job.stderr for job in results), results
+            executions = sum(log.count(n + '.drv from builder ') for log in logs)
+            assert executions == 1, (n, executions)
+        # A single execution can forward the same log line to several clients.
+        starts = {s for job in results for s in re.findall(r'EXEC-(\d+)', job.stderr)}
+        assert len(starts) == 1, (n, starts, results)
         for pod in builders:
             assert execute(pod, 'cat', result + '/result').stdout.strip() == n
             assert build(pod, expressions[n], no_build=True) == result
-        executions = sum(log.count(n + '.drv from builder ') for log in logs)
-        assert executions == 1, (n, executions)
-    passed('one_execution_per_derivation_in_a_burst')
 
+
+def scheduled_builds(name):
+    command = ('nix', 'build', '--no-link', '--print-out-paths', '--impure',
+               '--option', 'substituters', '', '-L')
+    build_burst(name, command, local_jobs=0)
+    passed('one_execution_per_derivation_in_a_burst')
+    build_burst(name + '-local', command, local_jobs=1)
+    passed('one_execution_with_local_slots_available')
+
+    command += ('--max-jobs', '0')
     failed = expression(name + '-error', before='echo intentional-failure >&2; exit 31;')
     job = execute(builders[0], *command, '--expr', failed, check=False)
     assert job.returncode != 0 and 'intentional-failure' in job.stderr, job
