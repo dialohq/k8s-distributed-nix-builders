@@ -10,6 +10,7 @@ use crate::{
     util::{Lock, durable, failpoint, read_json},
 };
 use anyhow::{Context, Result, ensure};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::PathBuf, sync::Arc};
@@ -211,7 +212,10 @@ pub async fn serve(
                 .max_decoding_message_size(MAX)
                 .max_encoding_message_size(MAX),
         )
-        .serve_with_incoming_shutdown(TcpIncoming::from(listener).with_nodelay(Some(true)), shutdown)
+        .serve_with_incoming_shutdown(
+            TcpIncoming::from(listener).with_nodelay(Some(true)),
+            shutdown,
+        )
         .await?;
     Ok(())
 }
@@ -254,13 +258,32 @@ impl Client {
         Ok(serde_json::from_slice(&reply.json)?)
     }
 }
-async fn snapshots(clients: &mut [Client], id: &str) -> Result<Vec<Snapshot>> {
-    let mut result = Vec::new();
-    for client in clients.iter_mut() {
-        result.push(serde_json::from_value(
-            client.call("snapshot", id, false, None).await?,
-        )?);
+async fn preflight(clients: &mut [Client], config: &Config, id: &str) -> Result<Vec<Value>> {
+    let mut reports = Vec::with_capacity(clients.len());
+    for (index, client) in clients.iter_mut().enumerate() {
+        let report = client.call("preflight", id, false, None).await?;
+        ensure!(
+            report["members"] == json!(config.nodes),
+            "participant membership mismatch"
+        );
+        ensure!(
+            report["index"] == index,
+            "GC endpoint has the wrong node identity"
+        );
+        reports.push(report);
     }
+    Ok(reports)
+}
+
+async fn snapshots(clients: &mut [Client], id: &str) -> Result<Vec<Snapshot>> {
+    let reads = clients.iter_mut().map(|client| async move {
+        let value = client.call("snapshot", id, false, None).await?;
+        Ok(serde_json::from_value(value)?)
+    });
+    let mut result = join_all(reads)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     result.push(serde_json::from_value(
         clients[0].call("snapshot", id, true, None).await?,
     )?);
@@ -331,34 +354,20 @@ pub async fn collect(
             token: token.clone(),
         });
     }
-    let mut goals = None;
     // Finishing is idempotent even if a peer already removed its marker.
     if state["phase"] != "finish" {
-        let mut reports = Vec::new();
-        for (index, client) in clients.iter_mut().enumerate() {
-            let report = client.call("preflight", &id, false, None).await?;
-            ensure!(
-                report["members"] == json!(config.nodes),
-                "participant membership mismatch"
-            );
-            ensure!(
-                report["index"] == index,
-                "GC endpoint has the wrong node identity"
-            );
-            reports.push(report);
-        }
+        let mut reports = preflight(&mut clients, config, &id).await?;
         if !dry && !file.exists() {
-            for (index, client) in clients.iter_mut().enumerate() {
+            for client in &mut clients {
                 client.call("maintain", &id, false, None).await?;
-                reports[index] = client.call("preflight", &id, false, None).await?;
             }
+            reports = preflight(&mut clients, config, &id).await?;
         }
         if let Some(policy) = &policy {
-            let (pressure, wanted) = policy.goals(&reports)?;
+            let (pressure, _) = policy.goals(&reports)?;
             if !pressure && !file.exists() {
                 return Ok(json!({"skipped":"below cache budget and disk pressure thresholds"}));
             }
-            goals = Some(wanted);
         }
     }
     if state.get("candidates").is_none() {
@@ -367,7 +376,11 @@ pub async fn collect(
         }
         let snapshots = snapshots(&mut clients, &id).await?;
         let mut candidate = plan(&id, &snapshots)?;
-        if let Some(wanted) = goals {
+        if let Some(policy) = &policy {
+            let (pressure, wanted) = policy.goals(&preflight(&mut clients, config, &id).await?)?;
+            if !pressure && !file.exists() {
+                return Ok(json!({"skipped":"disk pressure cleared during the first mark"}));
+            }
             candidate = oldest_first(candidate, &snapshots, &wanted)?;
             state["requested_bytes"] = json!(wanted);
         }
@@ -403,10 +416,14 @@ pub async fn collect(
         for client in &mut clients {
             client.call("plan", &id, false, Some(&plan)).await?;
         }
-        let mut acks = Vec::new();
-        for client in &mut clients {
-            acks.push(client.call("sweep", &id, false, None).await?);
-        }
+        // Wait for every worker even if one fails. Acknowledgements follow membership order.
+        let sweeps = clients
+            .iter_mut()
+            .map(|client| client.call("sweep", &id, false, None));
+        let acks = join_all(sweeps)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         state["acks"] = json!(acks);
         durable(&file, &state)?;
         failpoint("online-after-worker-acks");

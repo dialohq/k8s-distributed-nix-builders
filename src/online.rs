@@ -315,7 +315,9 @@ impl Node {
                     .live
                     .extend(Manifest::parse(ca["manifest"].clone())?.paths.into_keys());
             }
-            Admissions::open(&self.base.join("admissions"))?.for_each(|journal| {
+            let admissions = Admissions::open(&self.base.join("admissions"))?;
+            snapshot.discount_mounts(&admissions.plan()?);
+            admissions.for_each(|journal| {
                 if matches!(journal.status, crate::node::Status::Pending) {
                     snapshot.live.extend(journal.manifest.paths.keys().cloned());
                 }
