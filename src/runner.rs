@@ -725,6 +725,7 @@ mod tests {
                 .collect();
             crate::arc_client::reserve_preferred(
                 async move || samples.clone(),
+                crate::arc_client::Placement::Ci,
                 id,
                 "build",
                 &token,
@@ -770,8 +771,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_pool_spreads_related_listeners_in_any_order() -> Result<()> {
+        use crate::arc_client::{
+            Placement::{AvoidCi, Ci},
+            reserve_preferred,
+        };
+        for order in [
+            [Ci, AvoidCi, AvoidCi],
+            [AvoidCi, Ci, AvoidCi],
+            [AvoidCi, AvoidCi, Ci],
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (nodes, services, servers) = builders(dir.path()).await?;
+            let token = "Bearer test-token".parse()?;
+            let claim = async |id: &str, mode| {
+                let hints = [(9, 6, false), (4, 4, true), (11, 6, true)];
+                let sample = async || {
+                    hints
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(idle, workers, concurrent_build))| {
+                            (
+                                nodes[i].as_str(),
+                                RunnerCapacity {
+                                    idle,
+                                    workers,
+                                    concurrent_build,
+                                    attached: (4 - services[i].slots.available_permits()) as u64,
+                                },
+                            )
+                        })
+                        .collect()
+                };
+                reserve_preferred(sample, mode, id, "shared", &token, Duration::from_secs(2)).await
+            };
+            let mut held = Vec::new();
+            for (i, mode) in order.into_iter().enumerate() {
+                let (node, slot) = claim(&format!("job-{i}"), mode).await.unwrap();
+                assert_eq!(node == nodes[2], mode == Ci);
+                held.push(slot);
+            }
+            assert!(services.iter().all(|s| s.slots.available_permits() == 3));
+            assert!(claim("overflow", AvoidCi).await.is_none());
+            let extra =
+                crate::arc_client::choose(&nodes, "overflow", "shared", &token, &mut Vec::new())
+                    .await?;
+            assert!(extra.is_some());
+            for other in [0, 1] {
+                fs::remove_file(dir.path().join(format!("{other}/ready")))?;
+            }
+            for (input, mut events) in held {
+                drop(input);
+                assert!(events.message().await?.is_none());
+            }
+            let (last, _slot) = claim("only-ready", AvoidCi).await.unwrap();
+            assert_eq!(last, nodes[2]);
+            for server in servers {
+                server.abort();
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn preferred_placement_rechecks_a_standby_before_accepting_less_capacity() -> Result<()> {
-        use crate::arc_client::{choose, reserve_preferred};
+        use crate::arc_client::{Placement, choose, reserve_preferred};
         let dir = tempfile::tempdir()?;
         let (nodes, services, servers) = builders(dir.path()).await?;
         let token = "Bearer test-token".parse()?;
@@ -785,7 +849,7 @@ mod tests {
         let group = dir.path().join("0/no-cgroups/arc-first");
         fs::create_dir_all(&group)?;
         let procs = group.join("cgroup.procs");
-        let trial = async |other: u32, start_worker: bool, fresh: u32| -> Result<_> {
+        let trial = async |placement, other: u32, start_worker: bool, fresh: u32| -> Result<_> {
             fs::write(&procs, format!("{listener}\n"))?;
             let mut passes = 0;
             let sample = async || {
@@ -808,18 +872,33 @@ mod tests {
                     (nodes[1].as_str(), hint(other, 1)),
                 ]
             };
-            let (node, (input, mut events)) =
-                reserve_preferred(sample, "next", "ci", &token, Duration::from_secs(2))
-                    .await
-                    .unwrap();
+            let (node, (input, mut events)) = reserve_preferred(
+                sample,
+                placement,
+                "next",
+                "ci",
+                &token,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
             drop(input);
             assert!(events.message().await?.is_none());
             Ok((node, passes))
         };
-        assert_eq!(trial(6, false, 6).await?, (nodes[1].as_str(), 1));
-        assert_eq!(trial(4, false, 6).await?, (nodes[1].as_str(), 2));
-        assert_eq!(trial(4, true, 6).await?, (nodes[0].as_str(), 2));
-        assert_eq!(trial(4, true, 2).await?, (nodes[1].as_str(), 2));
+        for (mode, other, start_worker, fresh, chosen, passes) in [
+            (Placement::Ci, 6, false, 6, 1, 1),
+            (Placement::Ci, 4, false, 6, 1, 2),
+            (Placement::Ci, 4, true, 6, 0, 2),
+            (Placement::Ci, 4, true, 2, 1, 2),
+            (Placement::AvoidCi, 7, false, 6, 1, 2),
+            (Placement::AvoidCi, 7, true, 6, 0, 2),
+        ] {
+            assert_eq!(
+                trial(mode, other, start_worker, fresh).await?,
+                (nodes[chosen].as_str(), passes)
+            );
+        }
         assert_eq!(services[0].slots.available_permits(), 3);
         assert_eq!(services[1].slots.available_permits(), 4);
         drop((listening, working));

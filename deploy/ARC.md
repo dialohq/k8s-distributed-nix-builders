@@ -12,8 +12,9 @@ Full or unavailable builders skip the remaining rounds.
 Slow endpoints get a second chance after responsive ones. The builder
 enforces its slot count even if several clients arrive together.
 
-Set `DISTRIBUTED_NIX_RUNNER_POOL` on each ARC client to its scale set
-name (up to 64 letters, digits or hyphens). With a pool name, builders
+Set `DISTRIBUTED_NIX_RUNNER_POOL` to a group name of up to 64 letters,
+digits or hyphens. Scale sets that start jobs together can share a group.
+This keeps their GitHub labels and credentials separate. With a name, builders
 prefer fewer waiting listeners for the same pool, then fewer attachments
 overall. Without it they count all attachments. A runner counts as waiting
 until `Runner.Worker` is visible in its cgroup. ARC can request a replacement
@@ -23,19 +24,28 @@ where to place the extra listener. Missing process information only affects
 the preference. GitHub assigns work to listeners, and each job samples
 resources when it starts.
 
-For a scale set dedicated to full CI builds, set
-`DISTRIBUTED_NIX_RUNNER_PREFER_CI=true` on its ARC clients. Before sending JIT
-credentials, the client queries all builders concurrently. Each uses the
-default evaluator budget to estimate its worker count and whether one build
-can run alongside it. The client weights the worker count twice when both
-stages fit. It breaks ties by fewer attachments and then more idle CPUs.
-Queries hold no slots. If a standby in the same pool blocks a preferred
-builder, the client tries equally capable peers immediately. Before accepting
-a lower score, it waits 1.5 seconds and samples all builders once more.
-A competing attachment can invalidate a sample. The ordinary placement
-policy handles unavailable builders and insufficient capacity. Final job
-admission measures headroom again. A listener can sit idle between sampling and job
-assignment, so this is a preference.
+Set `DISTRIBUTED_NIX_RUNNER_PLACEMENT` on the ARC client to choose a policy.
+
+- `spread` is the default policy described above.
+- `ci` favors builders that can run evaluation and a build together.
+  The client doubles the estimated evaluation worker count when both stages
+  fit, then breaks ties by fewer attachments and more idle CPUs.
+- `avoid-ci` tries the builder ranked first by `ci` last. Among the others
+  it favors idle CPUs and breaks ties by fewer attachments.
+
+On three builders, one standby with `ci` and two with `avoid-ci` in the
+same pool can start three related jobs on separate builders. All three
+builders remain eligible for additional jobs from either scale set.
+Clients upgrading from 0.4.15 should replace
+`DISTRIBUTED_NIX_RUNNER_PREFER_CI=true` with `DISTRIBUTED_NIX_RUNNER_PLACEMENT=ci`.
+
+Both capacity policies query builders concurrently before sending JIT
+credentials. Queries hold no slots. If a standby blocks a preferred
+builder, the client tries peers of the same priority immediately. Before
+accepting a lower priority it waits 1.5 seconds and samples once more.
+A competing attachment can invalidate a sample. Both policies fall back
+to ordinary placement if the probes or reservations fail. The runner
+measures headroom again when the job starts.
 
 Set `builders.drainSeconds` to give active GitHub jobs time to finish during
 a controlled builder shutdown. This adds that many seconds to Kubernetes'

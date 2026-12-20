@@ -41,7 +41,7 @@ try:
                     'securityContext': {'readOnlyRootFilesystem': True, 'allowPrivilegeEscalation': False,
                                         'capabilities': {'drop': ['ALL']}},
                     'env': [{'name': 'HOME', 'value': '/run/distributed-nix-arc-client'},
-                            {'name': 'DISTRIBUTED_NIX_RUNNER_PREFER_CI', 'value': 'true'},
+                            {'name': 'DISTRIBUTED_NIX_RUNNER_PLACEMENT', 'value': 'ci'},
                             {'name': 'DISTRIBUTED_NIX_POD_UID', 'valueFrom': {'fieldRef': {'fieldPath': 'metadata.uid'}}},
                             {'name': 'ACTIONS_RUNNER_INPUT_JITCONFIG', 'value': 'e30='}],
                     'volumeMounts': [
