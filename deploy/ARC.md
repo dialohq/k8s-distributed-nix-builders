@@ -29,10 +29,12 @@ credentials, the client queries all builders concurrently. Each uses the
 default evaluator budget to estimate its worker count and whether one build
 can run alongside it. The client weights the worker count twice when both
 stages fit. It breaks ties by fewer attachments and then more idle CPUs.
-Queries hold no slots. A new attachment or a standby in the same pool can
-invalidate the choice. The ordinary placement policy handles stale samples,
-unavailable builders and insufficient capacity. Final job admission always
-measures headroom again. A listener can sit idle between sampling and job
+Queries hold no slots. If a standby in the same pool blocks a preferred
+builder, the client tries equally capable peers immediately. Before accepting
+a lower score, it waits 1.5 seconds and samples all builders once more.
+A competing attachment can invalidate a sample. The ordinary placement
+policy handles unavailable builders and insufficient capacity. Final job
+admission measures headroom again. A listener can sit idle between sampling and job
 assignment, so this is a preference.
 
 Set `builders.drainSeconds` to give active GitHub jobs time to finish during
