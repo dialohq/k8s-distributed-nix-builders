@@ -2,6 +2,7 @@ use super::headroom::{self, GIB, Room};
 use crate::util::Lock;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::BTreeSet,
     env, fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
@@ -25,6 +26,7 @@ struct Booked {
     cpus: usize,
     starting: usize,
     bytes: u64,
+    waiting: BTreeSet<u64>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -116,7 +118,7 @@ fn reservations(dir: &Path) -> Result<Booked> {
         let entry = entry?;
         let path = entry.path();
         let kind = path.extension().and_then(|v| v.to_str());
-        if !matches!(kind, Some("lease" | "build" | "launch")) {
+        if !matches!(kind, Some("lease" | "build" | "launch" | "waiting")) {
             continue;
         }
         ensure!(entry.file_type()?.is_file(), "invalid reservation type");
@@ -125,6 +127,14 @@ fn reservations(dir: &Path) -> Result<Booked> {
                 fs::remove_file(path)?;
                 continue;
             }
+        }
+        if kind == Some("waiting") {
+            let ticket = path
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .context("invalid queue ticket")?;
+            booked.waiting.insert(ticket.parse()?);
+            continue;
         }
         let text = fs::read_to_string(&path)?;
         let (amount, width) = text.split_once(' ').context("invalid reservation")?;
@@ -162,9 +172,34 @@ fn reservations(dir: &Path) -> Result<Booked> {
     Ok(booked)
 }
 
-fn reserve(dir: &Path, room: Room, request: Request, pid: u32) -> Result<Option<(Grant, Lock)>> {
+fn reserve(
+    dir: &Path,
+    room: Room,
+    request: Request,
+    pid: u32,
+    ticket: &mut Option<(u64, Lock)>,
+) -> Result<Option<(Grant, Lock)>> {
     let _guard = Lock::acquire(&dir.join("lock"), false)?;
-    let Some(grant) = request.grant(room, &reservations(dir)?) else {
+    let booked = reservations(dir)?;
+    let mut grant = request.grant(room, &booked);
+    if matches!(request, Request::Build { .. }) {
+        if booked.waiting.first() != ticket.as_ref().map(|(n, _)| n) {
+            grant = None;
+        }
+        if grant.is_none() && ticket.is_none() {
+            let n = booked
+                .waiting
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .checked_add(1)
+                .context("build queue overflow")?;
+            let lock = Lock::try_exclusive(&dir.join(format!("{n}.waiting")))?
+                .context("duplicate queue ticket")?;
+            *ticket = Some((n, lock));
+        }
+    }
+    let Some(grant) = grant else {
         return Ok(None);
     };
     let (suffix, a, b) = match request {
@@ -177,6 +212,7 @@ fn reserve(dir: &Path, room: Room, request: Request, pid: u32) -> Result<Option<
     let path = dir.join(format!("{pid}.{suffix}"));
     let lease = Lock::try_exclusive(&path)?.context("duplicate reservation")?;
     fs::write(&path, format!("{a} {b}"))?;
+    *ticket = None;
     Ok(Some((grant, lease)))
 }
 
@@ -208,12 +244,13 @@ pub(super) fn acquire(label: &str, request: Request) -> Result<(Grant, Lock)> {
     let dir = directory()?;
     let start = Instant::now();
     let mut report = Duration::ZERO;
+    let mut ticket = None;
     loop {
         let room = headroom::sample(match request {
             Request::Evaluate { ceiling, .. } => Some(ceiling),
             _ => None,
         })?;
-        let grant = reserve(&dir, room, request, process::id())?;
+        let grant = reserve(&dir, room, request, process::id(), &mut ticket)?;
         let elapsed = start.elapsed();
         if grant.is_some() || elapsed >= report {
             let detail = match &grant {
@@ -237,7 +274,12 @@ pub(super) fn acquire(label: &str, request: Request) -> Result<(Grant, Lock)> {
         if elapsed > Duration::from_secs(600) {
             bail!("insufficient capacity for {label} after 10 minutes");
         }
-        thread::sleep((Duration::from_millis(100) + elapsed / 10).min(Duration::from_secs(2)));
+        let cap = if ticket.is_some() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
+        thread::sleep((Duration::from_millis(100) + elapsed / 10).min(cap));
     }
 }
 
@@ -404,11 +446,11 @@ mod tests {
         let dir = temp.path();
         let pid = process::id();
         let room = Room { idle: 3, ..ROOM };
-        let (grant, build) = reserve(dir, room, BUILD, pid)?.unwrap();
+        let (grant, build) = reserve(dir, room, BUILD, pid, &mut None)?.unwrap();
         assert_eq!(grant, Grant { count: 1, cores: 2 });
-        let (grant, eval) = reserve(dir, room, EVAL, pid)?.unwrap();
+        let (grant, eval) = reserve(dir, room, EVAL, pid, &mut None)?.unwrap();
         assert_eq!(grant.count, 1);
-        assert!(reserve(dir, room, BUILD, pid + 1)?.is_none());
+        assert!(reserve(dir, room, BUILD, pid + 1, &mut None)?.is_none());
         let booked = reservations(dir)?;
         assert_eq!(booked.starting, 3);
         assert!(booked.bytes > PER_JOB);
@@ -418,10 +460,32 @@ mod tests {
             memory: 9 * GIB + GIB / 2,
             ..ROOM
         };
-        let (grant, eval) = reserve(dir, room, EVAL, pid)?.unwrap();
+        let (grant, eval) = reserve(dir, room, EVAL, pid, &mut None)?.unwrap();
         assert_eq!(grant.count, 4);
-        assert!(reserve(dir, room, BUILD, pid)?.is_none());
+        assert!(reserve(dir, room, BUILD, pid, &mut None)?.is_none());
         drop(eval);
+        assert_eq!(reservations(dir)?, Booked::default());
+        let (mut first, mut second, mut third) = (None, None, None);
+        let free = Room {
+            idle: 9,
+            memory: 10 * GIB,
+            ..ROOM
+        };
+        let scarce = Room {
+            memory: GIB,
+            ..ROOM
+        };
+        assert!(reserve(dir, scarce, BUILD, pid, &mut first)?.is_none());
+        assert!(reserve(dir, free, BUILD, pid + 1, &mut second)?.is_none());
+        assert!(reserve(dir, free, BUILD, pid + 2, &mut third)?.is_none());
+        assert!(reserve(dir, free, BUILD, pid + 1, &mut second)?.is_none());
+        let (grant, hold) = reserve(dir, free, BUILD, pid, &mut first)?.unwrap();
+        assert_eq!(grant, Grant { count: 3, cores: 2 });
+        assert!(first.is_none());
+        drop(second);
+        let (grant, last) = reserve(dir, free, BUILD, pid + 2, &mut third)?.unwrap();
+        assert_eq!(grant, Grant { count: 1, cores: 2 });
+        drop((hold, last));
         assert_eq!(reservations(dir)?, Booked::default());
         Ok(())
     }
