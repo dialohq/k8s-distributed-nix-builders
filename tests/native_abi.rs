@@ -2,28 +2,120 @@
 use anyhow::{Result, ensure};
 use distributed_nix::{native, util::output};
 use serde_json::json;
-use std::{fs, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+fn seed(source: &Path) -> Result<Vec<String>> {
+    fs::create_dir_all(source)?;
+    let mut paths = Vec::new();
+    for i in 0..2 {
+        let input = source.with_file_name(format!("fixture-{i}"));
+        fs::write(&input, format!("C ABI transaction fixture {i}\n"))?;
+        let out = output(
+            Command::new("nix-store")
+                .args(["--option", "build-users-group", "", "--store"])
+                .arg(source)
+                .arg("--add")
+                .arg(&input),
+        )?;
+        paths.push(String::from_utf8(out.stdout)?.trim().to_string());
+    }
+    Ok(paths)
+}
+
+#[test]
+fn independent_writers_publish_complete_realisations() -> Result<()> {
+    const WORKER: &str = "TEST_REGISTER_STORE";
+    if let Some(root) = std::env::var_os(WORKER) {
+        let manifest = serde_json::from_reader(std::io::stdin().lock())?;
+        native::register(Path::new(&root), &manifest)?;
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("store");
+    let paths = seed(&root)?;
+    let mut manifest = native::dump(&root, &paths)?;
+    let id = |i| format!("sha256:{i:064x}!out");
+    let mut deps = serde_json::Map::new();
+    for i in 1..=32 {
+        let path = paths[0].trim_start_matches("/nix/store/");
+        deps.insert(id(i), json!(path));
+        manifest.realisations.insert(
+            id(i),
+            json!({
+                "id":id(i), "outPath":path, "signatures":[], "dependentRealisations":{}
+            }),
+        );
+    }
+    let parent = id(0);
+    manifest.realisations.insert(
+        parent.clone(),
+        json!({
+            "id":parent, "outPath":paths[1].trim_start_matches("/nix/store/"),
+            "signatures":[], "dependentRealisations":deps
+        }),
+    );
+
+    let signatures: Vec<_> = (0..6).map(|i| format!("cache-{i}:sig")).collect();
+    let mut writers = Vec::new();
+    for signature in &signatures {
+        let mut writer = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "independent_writers_publish_complete_realisations",
+                "--nocapture",
+            ])
+            .env(WORKER, &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        manifest.realisations.get_mut(&parent).unwrap()["signatures"] = json!([signature]);
+        serde_json::to_writer(writer.stdin.as_mut().unwrap(), &manifest)?;
+        writers.push(writer);
+    }
+    // Each reader waits for EOF before entering the native store.
+    for writer in &mut writers {
+        drop(writer.stdin.take());
+    }
+    let statuses = writers
+        .iter_mut()
+        .map(std::process::Child::wait)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    ensure!(
+        statuses.iter().all(|s| s.success()),
+        "registration failed: {statuses:?}"
+    );
+
+    let db = rusqlite::Connection::open_with_flags(
+        root.join("nix/var/nix/db/db.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let counts: (i64, i64) = db.query_row(
+        "SELECT (SELECT count(*) FROM Realisations), (SELECT count(*) FROM RealisationsRefs)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(
+        counts == (33, 32),
+        "unexpected realisations and dependencies: {counts:?}"
+    );
+    manifest.realisations.get_mut(&parent).unwrap()["signatures"] = json!(signatures);
+    let result = native::dump_realisations(&root, &[manifest.realisations[&parent].clone()])?;
+    ensure!(result["manifest"]["realisations"] == serde_json::to_value(manifest.realisations)?);
+    Ok(())
+}
 
 #[test]
 fn native_transaction_roundtrip_conflict_and_concurrent_calls() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let source = tmp.path().join("source-store");
     let target = tmp.path().join("target-store");
-    fs::create_dir_all(&source)?;
     fs::create_dir_all(&target)?;
-    let mut paths = Vec::new();
-    for i in 0..2 {
-        let input = tmp.path().join(format!("fixture-{i}"));
-        fs::write(&input, format!("C ABI transaction fixture {i}\n"))?;
-        let out = output(
-            Command::new("nix-store")
-                .args(["--option", "build-users-group", "", "--store"])
-                .arg(&source)
-                .arg("--add")
-                .arg(&input),
-        )?;
-        paths.push(String::from_utf8(out.stdout)?.trim().to_string());
-    }
+    let paths = seed(&source)?;
     let manifest = native::dump(&source, &paths)?;
     ensure!(
         manifest.paths.len() == 2,
