@@ -127,6 +127,15 @@ def expression(name, ca=False, barrier=False, before=""):
     }''' % (name, "echo ready > /run/e2e-barrier/ready; read release < /run/e2e-barrier/release;" if barrier else before, name, ' __contentAddressed = true; outputHashMode = "recursive"; outputHashAlgo = "sha256";' if ca else '')
 
 
+def check_warm_reuse(pod, cases):
+    def last_change():
+        return execute(pod, 'stat', '-c', '%y', '/var/lib/distributed-nix/ca-outbox').stdout
+    before = last_change()
+    for expr, expected in cases:
+        assert build(pod, expr, no_build=True) == expected
+    assert last_change() == before, 'warm lookups changed the publication queue'
+
+
 def build_burst(name, command, local_jobs):
     names = [name + '-' + str(i) for i in range(4)]
     expressions = {n: expression(n, before="echo EXEC-$(date +%s%N) >&2; sleep 1;") for n in names}
@@ -261,6 +270,8 @@ ca_output = build(builders[0], ca)
 for pod in builders[1:]:
     assert eventually(lambda pod=pod: build(pod, ca, no_build=True)) == ca_output
 passed('content_addressed_reuse')
+eventually(lambda: check_warm_reuse(builders[0], [(plain, output), (ca, ca_output)]), timeout=30)
+passed('warm_reuse_without_republication')
 symlink_expression = '''let r = builtins.fromJSON (builtins.readFile /etc/distributed-nix/runtime.json); in
     derivation { name = "%s-symlink"; system = builtins.currentSystem;
       builder = "${builtins.storePath r.bash}/bin/bash";
