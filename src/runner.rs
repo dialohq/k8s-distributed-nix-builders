@@ -411,8 +411,13 @@ async fn execute(
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
 }
 
-impl Service {
-    fn ready<T>(&self, request: &Request<T>) -> Result<Runtime, Status> {
+#[tonic::async_trait]
+impl RunnerPool for Service {
+    type AttachStream = ReceiverStream<Result<RunnerEvent, Status>>;
+    async fn attach(
+        &self,
+        request: Request<tonic::Streaming<RunnerInput>>,
+    ) -> Result<Response<Self::AttachStream>, Status> {
         let supplied = request
             .metadata()
             .get("authorization")
@@ -428,36 +433,6 @@ impl Service {
         if self.poisoned.load(Ordering::Acquire) || !runtime.ready.is_file() {
             return Err(Status::unavailable("builder not ready"));
         }
-        Ok(runtime)
-    }
-}
-
-#[tonic::async_trait]
-impl RunnerPool for Service {
-    async fn capacity(&self, request: Request<Empty>) -> Result<Response<RunnerCapacity>, Status> {
-        let runtime = self.ready(&request)?;
-        let (idle, workers, concurrent_build) = tokio::task::spawn_blocking(crate::ci::estimate)
-            .await
-            .map_err(|_| Status::internal("capacity sampler stopped"))?
-            .map_err(|_| Status::unavailable("capacity measurement unavailable"))?;
-        let available = self.slots.available_permits();
-        if available == 0 {
-            return Err(Status::resource_exhausted("builder occupied"));
-        }
-        Ok(Response::new(RunnerCapacity {
-            attached: (runtime.slots - available) as u64,
-            idle,
-            workers,
-            concurrent_build,
-        }))
-    }
-
-    type AttachStream = ReceiverStream<Result<RunnerEvent, Status>>;
-    async fn attach(
-        &self,
-        request: Request<tonic::Streaming<RunnerInput>>,
-    ) -> Result<Response<Self::AttachStream>, Status> {
-        let runtime = self.ready(&request)?;
         let mut input = request.into_inner();
         let claim = match input.message().await?.and_then(|m| m.message) {
             Some(runner_input::Message::Claim(claim))
@@ -688,70 +663,6 @@ mod tests {
         Ok((nodes, services, servers))
     }
 
-    #[tokio::test]
-    async fn capacity_is_advisory_and_never_occupies_a_slot() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (nodes, services, servers) = builders(dir.path()).await?;
-        let token = tonic::metadata::MetadataValue::from_static("Bearer test-token");
-        let mut client = RunnerPoolClient::connect(format!("http://{}", nodes[0])).await?;
-        assert_eq!(
-            client.capacity(Empty {}).await.unwrap_err().code(),
-            tonic::Code::Unauthenticated
-        );
-        let sample = || {
-            let mut request = Request::new(Empty {});
-            request
-                .metadata_mut()
-                .insert("authorization", token.clone());
-            request
-        };
-        assert_eq!(client.capacity(sample()).await?.into_inner().attached, 0);
-        assert!(services.iter().all(|s| s.slots.available_permits() == 4));
-        let claim = async |id: &str| {
-            let samples: Vec<_> = [(9, 6, false), (5, 5, true), (2, 2, true)]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (idle, workers, concurrent_build))| {
-                    (
-                        nodes[i].as_str(),
-                        RunnerCapacity {
-                            attached: 0,
-                            idle,
-                            workers,
-                            concurrent_build,
-                        },
-                    )
-                })
-                .collect();
-            crate::arc_client::reserve_preferred(
-                async move || samples.clone(),
-                crate::arc_client::Placement::Ci,
-                id,
-                "build",
-                &token,
-                Duration::from_secs(2),
-            )
-            .await
-        };
-        let a = claim("a").await.unwrap();
-        let b = claim("b").await.unwrap();
-        let c = claim("c").await.unwrap();
-        assert_eq!([a.0, b.0, c.0], [&nodes[1], &nodes[0], &nodes[2]]);
-        assert_eq!(client.capacity(sample()).await?.into_inner().attached, 1);
-        assert!(claim("d").await.is_none());
-        let d = crate::arc_client::choose(&nodes, "d", "build", &token, &mut Vec::new()).await?;
-        assert!(d.is_some());
-        fs::remove_file(dir.path().join("0/ready"))?;
-        assert_eq!(
-            client.capacity(sample()).await.unwrap_err().code(),
-            tonic::Code::Unavailable
-        );
-        for server in servers {
-            server.abort();
-        }
-        Ok(())
-    }
-
     fn runner_process(
         name: &str,
     ) -> Result<(
@@ -768,146 +679,6 @@ mod tests {
                 let _ = stop.recv();
             })?;
         Ok((pid, done, thread))
-    }
-
-    #[tokio::test]
-    async fn shared_pool_spreads_related_listeners_in_any_order() -> Result<()> {
-        use crate::arc_client::{
-            Placement::{AvoidCi, Ci},
-            reserve_preferred,
-        };
-        for order in [
-            [Ci, AvoidCi, AvoidCi],
-            [AvoidCi, Ci, AvoidCi],
-            [AvoidCi, AvoidCi, Ci],
-        ] {
-            let dir = tempfile::tempdir()?;
-            let (nodes, services, servers) = builders(dir.path()).await?;
-            let token = "Bearer test-token".parse()?;
-            let claim = async |id: &str, mode| {
-                let hints = [(9, 6, false), (4, 4, true), (11, 6, true)];
-                let sample = async || {
-                    hints
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &(idle, workers, concurrent_build))| {
-                            (
-                                nodes[i].as_str(),
-                                RunnerCapacity {
-                                    idle,
-                                    workers,
-                                    concurrent_build,
-                                    attached: (4 - services[i].slots.available_permits()) as u64,
-                                },
-                            )
-                        })
-                        .collect()
-                };
-                reserve_preferred(sample, mode, id, "shared", &token, Duration::from_secs(2)).await
-            };
-            let mut held = Vec::new();
-            for (i, mode) in order.into_iter().enumerate() {
-                let (node, slot) = claim(&format!("job-{i}"), mode).await.unwrap();
-                assert_eq!(node == nodes[2], mode == Ci);
-                held.push(slot);
-            }
-            assert!(services.iter().all(|s| s.slots.available_permits() == 3));
-            assert!(claim("overflow", AvoidCi).await.is_none());
-            let extra =
-                crate::arc_client::choose(&nodes, "overflow", "shared", &token, &mut Vec::new())
-                    .await?;
-            assert!(extra.is_some());
-            for other in [0, 1] {
-                fs::remove_file(dir.path().join(format!("{other}/ready")))?;
-            }
-            for (input, mut events) in held {
-                drop(input);
-                assert!(events.message().await?.is_none());
-            }
-            let (last, _slot) = claim("only-ready", AvoidCi).await.unwrap();
-            assert_eq!(last, nodes[2]);
-            for server in servers {
-                server.abort();
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn preferred_placement_rechecks_a_standby_before_accepting_less_capacity() -> Result<()> {
-        use crate::arc_client::{Placement, choose, reserve_preferred};
-        let dir = tempfile::tempdir()?;
-        let (nodes, services, servers) = builders(dir.path()).await?;
-        let token = "Bearer test-token".parse()?;
-        let (first, _held) = choose(&nodes, "first", "ci", &token, &mut Vec::new())
-            .await?
-            .unwrap();
-        assert_eq!(first, nodes[0]);
-        let (listener, listening, listener_thread) = runner_process("Runner.Listener")?;
-        let (worker, working, worker_thread) = runner_process("Runner.Worker")?;
-        let (listener, worker) = (listener.await?, worker.await?);
-        let group = dir.path().join("0/no-cgroups/arc-first");
-        fs::create_dir_all(&group)?;
-        let procs = group.join("cgroup.procs");
-        let trial = async |placement, other: u32, start_worker: bool, fresh: u32| -> Result<_> {
-            fs::write(&procs, format!("{listener}\n"))?;
-            let mut passes = 0;
-            let sample = async || {
-                passes += 1;
-                assert!(passes <= 2);
-                if passes == 2 && start_worker {
-                    fs::write(&procs, format!("{listener}\n{worker}\n")).unwrap();
-                }
-                let hint = |workers, attached| RunnerCapacity {
-                    idle: workers + 2,
-                    workers,
-                    concurrent_build: true,
-                    attached,
-                };
-                vec![
-                    (
-                        nodes[0].as_str(),
-                        hint(if passes == 1 { 6 } else { fresh }, 1),
-                    ),
-                    (nodes[1].as_str(), hint(other, 1)),
-                ]
-            };
-            let (node, (input, mut events)) = reserve_preferred(
-                sample,
-                placement,
-                "next",
-                "ci",
-                &token,
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-            drop(input);
-            assert!(events.message().await?.is_none());
-            Ok((node, passes))
-        };
-        for (mode, other, start_worker, fresh, chosen, passes) in [
-            (Placement::Ci, 6, false, 6, 1, 1),
-            (Placement::Ci, 4, false, 6, 1, 2),
-            (Placement::Ci, 4, true, 6, 0, 2),
-            (Placement::Ci, 4, true, 2, 1, 2),
-            (Placement::AvoidCi, 7, false, 6, 1, 2),
-            (Placement::AvoidCi, 7, true, 6, 0, 2),
-        ] {
-            assert_eq!(
-                trial(mode, other, start_worker, fresh).await?,
-                (nodes[chosen].as_str(), passes)
-            );
-        }
-        assert_eq!(services[0].slots.available_permits(), 3);
-        assert_eq!(services[1].slots.available_permits(), 4);
-        drop((listening, working));
-        listener_thread.join().unwrap();
-        worker_thread.join().unwrap();
-        for server in servers {
-            server.abort();
-        }
-        Ok(())
     }
 
     #[tokio::test]
