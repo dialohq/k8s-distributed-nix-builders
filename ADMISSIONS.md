@@ -10,8 +10,15 @@ The publisher passes the validated canonical manifest's complete path set
 to Nix for transfer. Nix queries the destination for missing paths and
 sorts their dependencies before sending data. Admission checks every record
 for conflicts. Only new paths and changes to signatures or trust flags
-require path registration. Realisations are still validated and registered
-in dependency order.
+require path registration. Nix validates realisations in dependency order.
+
+The pinned Nix 2.33.6 store library allows duplicate entries in
+`RealisationsRefs`. Its registration routine inserts a dependency row
+on each replay, even when both ends already exist. The builder links
+the [patched library](native/store-replay.patch) to read each referenced
+record once, merge new signatures and fill missing dependency sets.
+Replaying the same record leaves the database unchanged. Existing rows,
+the storage schema and the Nix CLI stay intact.
 
 Two tables replace the historical JSON scan:
 

@@ -26,7 +26,7 @@
     checks.${system}.distributed-nix = package;
     devShells.${system}.default = pkgs.mkShell {
       inputsFrom = [package];
-      nativeBuildInputs = [pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.util-linux pkgs.nixVersions.latest];
+      nativeBuildInputs = [pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.util-linux pkgs.nixVersions.latest.out];
       NIX_CONFIG = "experimental-features = nix-command flakes ca-derivations";
     };
   };
