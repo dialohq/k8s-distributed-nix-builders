@@ -55,7 +55,6 @@ fn native_transaction_roundtrip_conflict_and_concurrent_calls() -> Result<()> {
         version()? == before,
         "identical admission rewrote the native store"
     );
-    drop(db);
     let ids = [
         format!("sha256:{}!out", "1".repeat(64)),
         format!("sha256:{}!out", "0".repeat(64)),
@@ -67,8 +66,23 @@ fn native_transaction_roundtrip_conflict_and_concurrent_calls() -> Result<()> {
             "dependentRealisations": if index == 0 { json!({}) } else { json!({&ids[0]: paths[0].trim_start_matches("/nix/store/")}) },
         }));
     }
+    let edges = || {
+        db.query_row("SELECT count(*) FROM RealisationsRefs", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let mut legacy = ca.clone();
+    legacy.realisations.get_mut(&ids[1]).unwrap()["dependentRealisations"] = json!({});
+    native::register(&target, &legacy)?;
+    ensure!(edges()? == 0);
     ensure!(native::register(&target, &ca)?["changed"] == 0);
-    ensure!(native::register(&target, &ca)?["changed"] == 0);
+    ensure!(edges()? == 1, "missing dependency was not restored");
+    let before = version()?;
+    for _ in 0..3 {
+        ensure!(native::register(&target, &ca)?["changed"] == 0);
+    }
+    ensure!(edges()? == 1, "replay duplicated a dependency");
+    ensure!(version()? == before, "replay rewrote the native store");
     let dumped = native::dump_realisations(&target, &[ca.realisations[&ids[1]].clone()])?;
     let result = distributed_nix::manifest::Manifest::parse(dumped["manifest"].clone())?;
     ensure!(
@@ -128,6 +142,18 @@ fn native_transaction_roundtrip_conflict_and_concurrent_calls() -> Result<()> {
         native::register(&target, &missing).is_err(),
         "incomplete CA closure was accepted"
     );
+    for signature in ["cache-a:one", "cache-b:two"] {
+        let mut signed = ca.clone();
+        signed.realisations.get_mut(&ids[1]).unwrap()["signatures"] = json!([signature]);
+        native::register(&target, &signed)?;
+    }
+    native::register(&target, &legacy)?;
+    let signed = native::dump_realisations(&target, &[ca.realisations[&ids[1]].clone()])?;
+    let record = &signed["manifest"]["realisations"][&ids[1]];
+    ensure!(record["signatures"] == json!(["cache-a:one", "cache-b:two"]));
+    ensure!(record["dependentRealisations"] == ca.realisations[&ids[1]]["dependentRealisations"]);
+    ensure!(edges()? == 1, "signature update duplicated a dependency");
+    drop(db);
     let roundtrip = native::dump(&target, &paths)?;
     for (p, info) in &manifest.paths {
         for key in [
