@@ -83,9 +83,24 @@ fn target(node: &Node, path: &str) -> PathBuf {
 #[test]
 fn live_admission_releases_export_gate_for_busy_outputs() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let (worker, mut paths, file) = fixture(temp.path())?;
-    paths.sort();
-    let locked = target(&worker, &format!("{}.lock", paths[1]));
+    let worker = node(temp.path());
+    let file = temp.path().join("manifest.json");
+    let first = "/nix/store/00000000000000000000000000000000-a";
+    let busy = "/nix/store/00000000000000000000000000000000-b";
+    let info = json!({
+        "narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "narSize":120,
+        "references":[],
+    });
+    durable(
+        &file,
+        &json!({
+            "version":1,
+            "roots":[first, busy],
+            "paths":{first:info, busy:info},
+        }),
+    )?;
+    let locked = target(&worker, &format!("{busy}.lock"));
     let held = Lock::acquire(&locked, false)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|s| -> Result<()> {
@@ -98,7 +113,9 @@ fn live_admission_releases_export_gate_for_busy_outputs() -> Result<()> {
     for path in ["online-roots.lock", "admit.lock"] {
         ensure!(Lock::try_exclusive(&worker.base.join(path))?.is_some());
     }
-    worker.admit(&file, false)?;
+    for path in [first, busy] {
+        ensure!(Lock::try_exclusive(&target(&worker, &format!("{path}.lock")))?.is_some());
+    }
     Ok(())
 }
 
@@ -336,7 +353,10 @@ fn busy_relocation_releases_maintenance_for_native_clients() -> Result<()> {
             "online-roots.lock",
             "admit.lock",
         ] {
-            ensure!(Lock::try_exclusive(&worker.base.join(lock))?.is_some());
+            ensure!(
+                Lock::try_exclusive(&worker.base.join(lock))?.is_some(),
+                "{name}: {lock}"
+            );
         }
         ensure!(worker.relocate(&[], &BTreeSet::new())?["relocated"] == 0);
     }
