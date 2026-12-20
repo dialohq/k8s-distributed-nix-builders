@@ -100,9 +100,10 @@ existing allocations room to contract when another workload grows.
 The kernel kills an out-of-memory job as a unit. A remote build reports
 that failure to its subscribers. The controller leaves CPU quotas unchanged
 and uses CPU weights of 100 for active jobs and 10 for idle listeners.
-Admission and remote placement sample the pool's memory pressure as well
-as host pressure. They pause new reservations at 1% memory stall time
-over the last ten seconds.
+Admission and remote placement pause new reservations if jobs stall on
+memory for at least 1% of the current scheduling sample. The host and
+ancestor cgroups retain a separate 1% guard on the ten-second average of
+full memory pressure.
 
 ## Requirements and current boundaries
 
