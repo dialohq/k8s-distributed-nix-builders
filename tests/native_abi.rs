@@ -43,9 +43,19 @@ fn native_transaction_roundtrip_conflict_and_concurrent_calls() -> Result<()> {
     }
     let registered = native::register(&target, &manifest)?;
     ensure!(
-        registered["registered"] == true && registered["paths"] == 2,
+        registered["registered"] == true && registered["paths"] == 2 && registered["changed"] == 2,
         "registration failed"
     );
+    let db = rusqlite::Connection::open(target.join("nix/var/nix/db/db.sqlite"))?;
+    let version = || db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+    let before = version()?;
+    let replay = native::register(&target, &manifest)?;
+    ensure!(replay["changed"] == 0 && replay["paths"] == 2);
+    ensure!(
+        version()? == before,
+        "identical admission rewrote the native store"
+    );
+    drop(db);
     let ids = [
         format!("sha256:{}!out", "1".repeat(64)),
         format!("sha256:{}!out", "0".repeat(64)),
@@ -57,8 +67,8 @@ fn native_transaction_roundtrip_conflict_and_concurrent_calls() -> Result<()> {
             "dependentRealisations": if index == 0 { json!({}) } else { json!({&ids[0]: paths[0].trim_start_matches("/nix/store/")}) },
         }));
     }
-    native::register(&target, &ca)?;
-    native::register(&target, &ca)?;
+    ensure!(native::register(&target, &ca)?["changed"] == 0);
+    ensure!(native::register(&target, &ca)?["changed"] == 0);
     let dumped = native::dump_realisations(&target, &[ca.realisations[&ids[1]].clone()])?;
     let result = distributed_nix::manifest::Manifest::parse(dumped["manifest"].clone())?;
     ensure!(
@@ -234,6 +244,12 @@ fn native_transaction_roundtrip_conflict_and_concurrent_calls() -> Result<()> {
         }
         Ok(())
     })?;
+    let mut signed = manifest.clone();
+    signed.paths.get_mut(&paths[0]).unwrap()["signatures"] = json!(["test:signature"]);
+    ensure!(native::register(&target, &signed)?["changed"] == 1);
+    ensure!(native::register(&target, &manifest)?["changed"] == 0);
+    let retained = native::dump(&target, &paths)?;
+    ensure!(retained.paths[&paths[0]]["signatures"] == json!(["test:signature"]));
     let integrity = output(
         Command::new("nix-store")
             .args(["--store"])

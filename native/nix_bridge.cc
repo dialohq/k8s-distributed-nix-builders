@@ -246,7 +246,8 @@ nlohmann::json invoke(uint32_t op, const char *uri, const nlohmann::json &input)
         auto target = nix::openStore(input.at("target").get<std::string>());
         nix::StorePathSet roots, closure;
         for (const auto & path : input.at("paths")) roots.insert(store->parseStorePath(path.get<std::string>()));
-        store->computeFSClosure(roots, closure);
+        if (input.value("closed", false)) closure = std::move(roots);
+        else store->computeFSClosure(roots, closure);
         nix::copyPaths(*store, *target, closure, nix::NoRepair, nix::NoCheckSigs, nix::NoSubstitute);
         return {{"paths", closure.size()}};
     }
@@ -374,7 +375,7 @@ nlohmann::json invoke(uint32_t op, const char *uri, const nlohmann::json &input)
         return {{"deleted", result.paths}, {"bytes_freed", result.bytesFreed}};
     }
     if (input.at("version") != 1) throw nix::Error("unsupported manifest version");
-    nix::ValidPathInfos infos;
+    nix::ValidPathInfos changes;
     nlohmann::json existing = nlohmann::json::array();
     auto preserveLocal = input.value("_preserveLocal", std::set<std::string>{});
     nlohmann::json localVariants = nlohmann::json::array();
@@ -393,14 +394,15 @@ nlohmann::json invoke(uint32_t op, const char *uri, const nlohmann::json &input)
             }
             info.sigs.insert(old->sigs.begin(), old->sigs.end());
             info.ultimate = old->ultimate || info.ultimate;
+            if (info.sigs == old->sigs && info.ultimate == old->ultimate) continue;
         }
-        infos.emplace(info.path, info);
+        changes.emplace(info.path, info);
     }
     std::map<nix::DrvOutput, nix::Realisation> realisations;
     auto realisationJSON = input.value("realisations", nlohmann::json::object());
     for (const auto & [id, value] : realisationJSON.items()) {
         auto r = value.get<nix::Realisation>();
-        if (id != r.id.to_string() || !infos.contains(r.outPath))
+        if (id != r.id.to_string() || !input.at("paths").contains(store->printStorePath(r.outPath)))
             throw nix::Error("realisation is outside the manifest closure");
         if (auto old = store->queryRealisation(r.id); old && !r.isCompatibleWith(*old))
             throw nix::Error("conflicting realisation '%s'", id);
@@ -423,10 +425,10 @@ nlohmann::json invoke(uint32_t op, const char *uri, const nlohmann::json &input)
     };
     for (const auto & [id, _] : realisations) visit(id);
     if (op == DISTRIBUTED_NIX_REGISTER) {
-        local->registerValidPaths(infos);
+        if (!changes.empty()) local->registerValidPaths(changes);
         for (const auto & id : order) local->registerDrvOutput(realisations.at(id), nix::NoCheckSigs);
     }
-    return {{"paths", infos.size()}, {"existing", existing}, {"local_variants", localVariants}, {"registered", op == DISTRIBUTED_NIX_REGISTER}};
+    return {{"paths", input.at("paths").size()}, {"changed", changes.size()}, {"existing", existing}, {"local_variants", localVariants}, {"registered", op == DISTRIBUTED_NIX_REGISTER}};
 }
 }
 
