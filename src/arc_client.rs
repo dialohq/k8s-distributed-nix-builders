@@ -4,8 +4,9 @@ use crate::online_rpc::{
     wire::{runner_pool_client::RunnerPoolClient, *},
 };
 use anyhow::{Context, Result};
+use futures_util::future::join_all;
 use serde::Deserialize;
-use std::{fs, io::Write, path::PathBuf, time::Duration};
+use std::{cmp::Reverse, fs, io::Write, path::PathBuf, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
@@ -16,13 +17,7 @@ use tonic::{Request, Status, transport::Endpoint};
 type Reservation = (mpsc::Sender<RunnerInput>, tonic::Streaming<RunnerEvent>);
 type Token = tonic::metadata::MetadataValue<tonic::metadata::Ascii>;
 
-async fn reserve(
-    address: &str,
-    id: &str,
-    pool: &str,
-    token: Token,
-    max_attached: u64,
-) -> Result<Reservation, Status> {
+async fn client(address: &str) -> Result<RunnerPoolClient<tonic::transport::Channel>, Status> {
     let endpoint = Endpoint::from_shared(format!("http://{address}"))
         .map_err(|e| Status::invalid_argument(e.to_string()))?
         .connect_timeout(Duration::from_secs(5))
@@ -33,7 +28,17 @@ async fn reserve(
         .connect()
         .await
         .map_err(|e| Status::unavailable(e.to_string()))?;
-    let mut client = RunnerPoolClient::new(channel);
+    Ok(RunnerPoolClient::new(channel))
+}
+
+async fn reserve(
+    address: &str,
+    id: &str,
+    pool: &str,
+    token: Token,
+    max_attached: u64,
+) -> Result<Reservation, Status> {
+    let mut client = client(address).await?;
     let (sender, receiver) = mpsc::channel(2);
     sender
         .try_send(RunnerInput {
@@ -57,6 +62,74 @@ async fn reserve(
         ));
     }
     Ok((sender, response))
+}
+
+fn preference(hint: &RunnerCapacity) -> (u64, Reverse<u64>, u32) {
+    let stages = if hint.concurrent_build { 2 } else { 1 };
+    (
+        u64::from(hint.workers) * stages,
+        Reverse(hint.attached),
+        hint.idle,
+    )
+}
+
+async fn prefer_ci<'a>(
+    nodes: &'a [String],
+    id: &str,
+    pool: &str,
+    token: &Token,
+) -> Option<(&'a str, Reservation)> {
+    let budget = Duration::from_millis(350);
+    let probes = nodes.iter().map(|address| async move {
+        let probe = async {
+            let mut request = Request::new(Empty {});
+            request
+                .metadata_mut()
+                .insert("authorization", token.clone());
+            client(address).await?.capacity(request).await
+        };
+        let hint = tokio::time::timeout(budget, probe)
+            .await
+            .ok()?
+            .ok()?
+            .into_inner();
+        (hint.workers > 0).then_some((address.as_str(), hint))
+    });
+    let options = join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    reserve_preferred(options, id, pool, token, budget).await
+}
+
+pub(crate) async fn reserve_preferred<'a>(
+    mut options: Vec<(&'a str, RunnerCapacity)>,
+    id: &str,
+    pool: &str,
+    token: &Token,
+    budget: Duration,
+) -> Option<(&'a str, Reservation)> {
+    options.sort_by_key(|(_, hint)| Reverse(preference(hint)));
+    let deadline = tokio::time::Instant::now() + budget;
+    for (address, hint) in options {
+        // A competing claim or a standby in this pool invalidates the sample.
+        let claim = reserve(
+            address,
+            id,
+            pool,
+            token.clone(),
+            hint.attached.saturating_add(1),
+        );
+        if let Ok(Ok(slot)) = tokio::time::timeout_at(deadline, claim).await {
+            eprintln!(
+                "CI placement: {} idle CPUs, {} evaluation workers, concurrent build: {}",
+                hint.idle, hint.workers, hint.concurrent_build
+            );
+            return Some((address, slot));
+        }
+    }
+    None
 }
 
 pub(crate) async fn choose<'a>(
@@ -161,6 +234,7 @@ pub async fn run() -> Result<i32> {
     let token: Token = format!("Bearer {}", config.token()?).parse()?;
     let id = std::env::var("DISTRIBUTED_NIX_POD_UID")?;
     let scale_set = std::env::var("DISTRIBUTED_NIX_RUNNER_POOL").unwrap_or_default();
+    let prefer = std::env::var("DISTRIBUTED_NIX_RUNNER_PREFER_CI").as_deref() == Ok("true");
     let jit = std::env::var("ACTIONS_RUNNER_INPUT_JITCONFIG")
         .context("ARC did not supply JIT configuration")?;
     let agent = std::env::var("GITHUB_ACTIONS_RUNNER_EXTRA_USER_AGENT").unwrap_or_default();
@@ -180,9 +254,17 @@ pub async fn run() -> Result<i32> {
     let mut last_wait = Vec::new();
     loop {
         let mut waiting = Vec::new();
+        let find = async {
+            if prefer && config.nodes.len() > 1 {
+                if let Some(slot) = prefer_ci(&config.nodes, &id, &scale_set, &token).await {
+                    return Ok(Some(slot));
+                }
+            }
+            choose(&config.nodes, &id, &scale_set, &token, &mut waiting).await
+        };
         let reservation = tokio::select! {
             _ = &mut stopping => return Ok(143),
-            result = choose(&config.nodes, &id, &scale_set, &token, &mut waiting) => result?,
+            result = find => result?,
         };
         if let Some((address, (sender, mut response))) = reservation {
             sender
@@ -212,5 +294,26 @@ pub async fn run() -> Result<i32> {
             last_wait = waiting;
         }
         tokio::select! { _ = &mut stopping => return Ok(143), _ = tokio::time::sleep(Duration::from_secs(1)) => () }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_parallel_work_but_accounts_for_busy_cpus_and_attachments() {
+        let score = |idle, workers, concurrent_build, attached| {
+            preference(&RunnerCapacity {
+                idle,
+                workers,
+                concurrent_build,
+                attached,
+            })
+        };
+        assert!(score(5, 5, true, 1) > score(9, 6, false, 1));
+        assert!(score(9, 6, false, 1) > score(2, 2, true, 0));
+        assert!(score(6, 6, true, 0) > score(12, 6, true, 1));
+        assert!(score(12, 6, true, 1) > score(6, 6, true, 1));
     }
 }

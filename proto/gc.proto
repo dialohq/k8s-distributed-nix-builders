@@ -38,7 +38,14 @@ message StoreReply { bytes json = 1; }
 
 // Runs only the image's configured GitHub runner, never caller-supplied commands.
 service RunnerPool {
+  rpc Capacity(Empty) returns (RunnerCapacity);
   rpc Attach(stream RunnerInput) returns (stream RunnerEvent);
+}
+message RunnerCapacity {
+  uint64 attached = 1;
+  uint32 idle = 2;
+  uint32 workers = 3;
+  bool concurrent_build = 4;
 }
 message RunnerClaim {
   string id = 1;

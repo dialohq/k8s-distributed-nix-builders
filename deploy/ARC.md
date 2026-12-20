@@ -23,6 +23,18 @@ where to place the extra listener. Missing process information only affects
 the preference. GitHub assigns work to listeners, and each job samples
 resources when it starts.
 
+For a scale set dedicated to full CI builds, set
+`DISTRIBUTED_NIX_RUNNER_PREFER_CI=true` on its ARC clients. Before sending JIT
+credentials, the client queries all builders concurrently. Each uses the
+default evaluator budget to estimate its worker count and whether one build
+can run alongside it. The client weights the worker count twice when both
+stages fit. It breaks ties by fewer attachments and then more idle CPUs.
+Queries hold no slots. A new attachment or a standby in the same pool can
+invalidate the choice. The ordinary placement policy handles stale samples,
+unavailable builders and insufficient capacity. Final job admission always
+measures headroom again. A listener can sit idle between sampling and job
+assignment, so this is a preference.
+
 Set `builders.drainSeconds` to give active GitHub jobs time to finish during
 a controlled builder shutdown. This adds that many seconds to Kubernetes'
 60-second termination grace period. Zero disables draining. A terminating

@@ -411,13 +411,8 @@ async fn execute(
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
 }
 
-#[tonic::async_trait]
-impl RunnerPool for Service {
-    type AttachStream = ReceiverStream<Result<RunnerEvent, Status>>;
-    async fn attach(
-        &self,
-        request: Request<tonic::Streaming<RunnerInput>>,
-    ) -> Result<Response<Self::AttachStream>, Status> {
+impl Service {
+    fn ready<T>(&self, request: &Request<T>) -> Result<Runtime, Status> {
         let supplied = request
             .metadata()
             .get("authorization")
@@ -433,6 +428,36 @@ impl RunnerPool for Service {
         if self.poisoned.load(Ordering::Acquire) || !runtime.ready.is_file() {
             return Err(Status::unavailable("builder not ready"));
         }
+        Ok(runtime)
+    }
+}
+
+#[tonic::async_trait]
+impl RunnerPool for Service {
+    async fn capacity(&self, request: Request<Empty>) -> Result<Response<RunnerCapacity>, Status> {
+        let runtime = self.ready(&request)?;
+        let (idle, workers, concurrent_build) = tokio::task::spawn_blocking(crate::ci::estimate)
+            .await
+            .map_err(|_| Status::internal("capacity sampler stopped"))?
+            .map_err(|_| Status::unavailable("capacity measurement unavailable"))?;
+        let available = self.slots.available_permits();
+        if available == 0 {
+            return Err(Status::resource_exhausted("builder occupied"));
+        }
+        Ok(Response::new(RunnerCapacity {
+            attached: (runtime.slots - available) as u64,
+            idle,
+            workers,
+            concurrent_build,
+        }))
+    }
+
+    type AttachStream = ReceiverStream<Result<RunnerEvent, Status>>;
+    async fn attach(
+        &self,
+        request: Request<tonic::Streaming<RunnerInput>>,
+    ) -> Result<Response<Self::AttachStream>, Status> {
+        let runtime = self.ready(&request)?;
         let mut input = request.into_inner();
         let claim = match input.message().await?.and_then(|m| m.message) {
             Some(runner_input::Message::Claim(claim))
@@ -661,6 +686,69 @@ mod tests {
             services.push(service);
         }
         Ok((nodes, services, servers))
+    }
+
+    #[tokio::test]
+    async fn capacity_is_advisory_and_never_occupies_a_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (nodes, services, servers) = builders(dir.path()).await?;
+        let token = tonic::metadata::MetadataValue::from_static("Bearer test-token");
+        let mut client = RunnerPoolClient::connect(format!("http://{}", nodes[0])).await?;
+        assert_eq!(
+            client.capacity(Empty {}).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+        let sample = || {
+            let mut request = Request::new(Empty {});
+            request
+                .metadata_mut()
+                .insert("authorization", token.clone());
+            request
+        };
+        assert_eq!(client.capacity(sample()).await?.into_inner().attached, 0);
+        assert!(services.iter().all(|s| s.slots.available_permits() == 4));
+        let claim = async |id: &str| {
+            let samples = [(9, 6, false), (5, 5, true), (2, 2, true)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (idle, workers, concurrent_build))| {
+                    (
+                        nodes[i].as_str(),
+                        RunnerCapacity {
+                            attached: 0,
+                            idle,
+                            workers,
+                            concurrent_build,
+                        },
+                    )
+                })
+                .collect();
+            crate::arc_client::reserve_preferred(
+                samples,
+                id,
+                "build",
+                &token,
+                Duration::from_secs(2),
+            )
+            .await
+        };
+        let a = claim("a").await.unwrap();
+        let b = claim("b").await.unwrap();
+        let c = claim("c").await.unwrap();
+        assert_eq!([a.0, b.0, c.0], [&nodes[1], &nodes[0], &nodes[2]]);
+        assert_eq!(client.capacity(sample()).await?.into_inner().attached, 1);
+        assert!(claim("d").await.is_none());
+        let d = crate::arc_client::choose(&nodes, "d", "build", &token, &mut Vec::new()).await?;
+        assert!(d.is_some());
+        fs::remove_file(dir.path().join("0/ready"))?;
+        assert_eq!(
+            client.capacity(sample()).await.unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+        for server in servers {
+            server.abort();
+        }
+        Ok(())
     }
 
     fn runner_process(
