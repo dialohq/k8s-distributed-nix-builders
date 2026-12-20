@@ -80,8 +80,9 @@ The last subscriber leaving cancels the worker cgroup. If a worker crashes,
 the hook tries one replacement on a separate peer that holds no subscriber
 locks for that derivation. It can wait up to 30 seconds for spare capacity,
 within the original build and silence timeouts. Derivation errors and OOM
-kills return directly. Assignments are in memory. A partition or coordinator
-restart can cause duplicate work.
+kills return directly. The worker logs the derivation and exit status on
+interruption even when the replacement succeeds. Assignments are in memory.
+A partition or coordinator restart can cause duplicate work.
 
 ### Job budgets
 
