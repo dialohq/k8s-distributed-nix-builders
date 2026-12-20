@@ -135,12 +135,16 @@ fn hard_limit(old: u64, target: u64, used: u64) -> u64 {
     (target / QUANTUM * QUANTUM).max(safe.min(old))
 }
 
+fn setting(path: &Path, name: &str) -> Result<u64> {
+    let text = fs::read_to_string(path.join(name))?;
+    match text.trim() {
+        "max" => Ok(u64::MAX),
+        n => n.parse().with_context(|| format!("read {name}")),
+    }
+}
+
 fn apply_max(path: &Path, target: u64, used: u64) -> Result<u64> {
-    let text = fs::read_to_string(path.join("memory.max"))?;
-    let old = match text.trim() {
-        "max" => u64::MAX,
-        n => n.parse()?,
-    };
+    let old = setting(path, "memory.max")?;
     let max = hard_limit(old, target, used);
     if max != old {
         write(path, "memory.max", max)?;
@@ -149,7 +153,7 @@ fn apply_max(path: &Path, target: u64, used: u64) -> Result<u64> {
 }
 
 fn update(path: &Path, name: &str, value: u64) -> Result<()> {
-    if fs::read_to_string(path.join(name))?.trim().parse::<u64>()? != value {
+    if setting(path, name)? != value {
         write(path, name, value)?;
     }
     Ok(())
@@ -218,6 +222,7 @@ fn tick(pool: &Path, ancestors: &[PathBuf]) -> Result<()> {
     let used = resident(pool)?;
     let budget = Budget::measure(used, ancestors)?;
     apply_max(pool, budget.max, used)?;
+    let mut result = Ok(());
     let mut jobs = Vec::new();
     for entry in fs::read_dir(pool)? {
         let entry = entry?;
@@ -227,23 +232,49 @@ fn tick(pool: &Path, ancestors: &[PathBuf]) -> Result<()> {
         match Job::read(entry.path()) {
             Ok(job) => jobs.push(job),
             Err(error) if removed(&error) => continue,
-            Err(error) => return Err(error),
+            Err(error) => result = Err(error.context(format!("sample {}", entry.path().display()))),
         }
     }
     for (job, share) in jobs.iter().zip(shares(&jobs, budget)) {
         if let Err(error) = job.apply(share) {
             if !removed(&error) {
-                return Err(error);
+                result = Err(error.context(format!("update {}", job.path.display())));
             }
         }
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ci::headroom::GIB;
+
+    #[test]
+    fn newly_created_leaves_are_updated_even_when_a_sibling_fails() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pool = tmp.path();
+        let bad = pool.join("arc-bad");
+        let good = pool.join("arc-good");
+        for dir in [pool, &bad, &good] {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("memory.current"), "0")?;
+            fs::write(dir.join("memory.stat"), "file 0\nshmem 0")?;
+            fs::write(dir.join("memory.max"), "max")?;
+            fs::write(dir.join("memory.high"), "max")?;
+            fs::write(dir.join("cpu.weight"), "1")?;
+        }
+        fs::write(bad.join("memory.high"), "invalid")?;
+        let error = tick(pool, &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("arc-bad"));
+        assert!(setting(&good, "memory.high")? < u64::MAX);
+        assert!(setting(&good, "memory.max")? < u64::MAX);
+        assert_eq!(setting(&good, "cpu.weight")?, 100);
+        fs::write(bad.join("memory.high"), "max")?;
+        tick(pool, &[])?;
+        assert!(setting(&bad, "memory.high")? < u64::MAX);
+        Ok(())
+    }
     fn active(used: u64) -> Job {
         Job {
             path: PathBuf::new(),
