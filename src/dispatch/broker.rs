@@ -19,6 +19,22 @@ pub(super) fn event(kind: Kind, data: impl Into<Vec<u8>>) -> BuildEvent {
     }
 }
 
+fn rejection_reply(job: &BuildRequest, status: &Status) -> Kind {
+    // A decline lets every subscriber build locally. A postponement releases
+    // the Nix output locks and asks for a new assignment.
+    if status.code() == tonic::Code::ResourceExhausted && job.failed_target == 0 {
+        Kind::Postpone
+    } else {
+        Kind::Decline
+    }
+}
+
+async fn hook_closed(socket: &mut UnixStream) -> Result<()> {
+    let mut byte = [0];
+    ensure!(socket.read(&mut byte).await? == 0, "unexpected hook data");
+    Ok(())
+}
+
 pub(super) struct Export {
     pub uri: String,
     _proxy: crate::transport::Proxy,
@@ -97,19 +113,12 @@ impl Pool {
                 .ok_or_else(|| Status::unavailable("no assignment"))?;
             Ok::<_, Status>((stream, assigned))
         })
-        .await;
+        .await
+        .unwrap_or_else(|_| Err(Status::deadline_exceeded("placement timed out")));
         let (lease, assigned) = match assignment {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(status))
-                if status.code() == tonic::Code::ResourceExhausted
-                    && job.local_slots == 0
-                    && job.failed_target == 0 =>
-            {
-                write_frame(&mut socket, &event(Kind::Postpone, [])).await?;
-                return Ok(());
-            }
-            _ => {
-                write_frame(&mut socket, &event(Kind::Decline, [])).await?;
+            Ok(reply) => reply,
+            Err(status) => {
+                write_frame(&mut socket, &event(rejection_reply(&job, &status), [])).await?;
                 return Ok(());
             }
         };
@@ -140,21 +149,16 @@ impl Pool {
                     _ => Err(Status::unavailable("builder stopped before reservation")),
                 }
             })
-            .await;
+            .await
+            .unwrap_or_else(|_| Err(Status::deadline_exceeded("reservation timed out")));
             let mut work = match ready {
-                Ok(Ok(work)) => work,
-                Ok(Err(status)) if status.code() == tonic::Code::ResourceExhausted => {
-                    let reply = if job.local_slots == 0 && job.failed_target == 0 {
-                        Kind::Postpone
-                    } else {
-                        Kind::Decline
-                    };
+                Ok(work) => work,
+                Err(status) => {
+                    let reply = rejection_reply(&job, &status);
+                    if reply == Kind::Decline {
+                        eprintln!("builder {} could not reserve {}", target - 1, job.drv);
+                    }
                     write_frame(&mut socket, &event(reply, [])).await?;
-                    return Ok(());
-                }
-                _ => {
-                    eprintln!("builder {} could not reserve {}", target - 1, job.drv);
-                    write_frame(&mut socket, &event(Kind::Decline, [])).await?;
                     return Ok(());
                 }
             };
@@ -166,10 +170,9 @@ impl Pool {
             let inputs: BuildInput = read_frame(&mut socket).await?;
             send.send(inputs).await?;
             drop(send);
-            let mut eof = [0u8; 1];
             loop {
                 let message = tokio::select! {
-                    _ = socket.read(&mut eof) => return Ok(()),
+                    result = hook_closed(&mut socket) => return result,
                     result = work.message() => match result {
                         Ok(Some(message)) => message,
                         _ => event(Kind::Interrupted, b"builder disconnected\n"),
@@ -183,14 +186,14 @@ impl Pool {
                     }
                     Kind::Interrupted => {
                         write_frame(&mut socket, &message).await?;
-                        socket.read(&mut eof).await?;
+                        hook_closed(&mut socket).await?;
                         break;
                     }
                     Kind::Built => {
                         let export = self.proxy(target)?;
                         write_frame(&mut socket, &event(Kind::Built, export.uri.as_bytes()))
                             .await?;
-                        socket.read(&mut eof).await?;
+                        hook_closed(&mut socket).await?;
                         break;
                     }
                     _ => bail!("unexpected builder event"),
@@ -237,6 +240,38 @@ pub(super) async fn wait_for_local_build(lock: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hook_completion_requires_eof() -> Result<()> {
+        let (mut broker, hook) = UnixStream::pair()?;
+        drop(hook);
+        hook_closed(&mut broker).await?;
+        let (mut broker, mut hook) = UnixStream::pair()?;
+        hook.write_all(b"x").await?;
+        assert!(hook_closed(&mut broker).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_races_rejoin_the_pool_even_with_local_slots() {
+        let busy = Status::resource_exhausted("busy");
+        let offline = Status::unavailable("offline");
+        for (local_slots, willing) in [(0, false), (1, false), (1, true)] {
+            let job = BuildRequest {
+                local_slots,
+                willing,
+                ..Default::default()
+            };
+            assert_eq!(rejection_reply(&job, &busy), Kind::Postpone);
+            assert_eq!(rejection_reply(&job, &offline), Kind::Decline);
+        }
+        let retry = BuildRequest {
+            failed_target: 2,
+            ..Default::default()
+        };
+        assert_eq!(rejection_reply(&retry, &busy), Kind::Decline);
+    }
+
     #[test]
     fn local_lease_tracks_the_original_output_lock() -> Result<()> {
         let temp = tempfile::NamedTempFile::new()?;

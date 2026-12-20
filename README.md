@@ -9,7 +9,7 @@ nodes meet the [kernel and storage requirements](#requirements-and-current-bound
 
 ```sh
 helm upgrade --install nix-builders \
-  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.17 \
+  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.18 \
   --namespace nix-builders --create-namespace \
   --set store.storageClass=YOUR_BLOCK_STORAGE_CLASS \
   --set builders.storageClass=YOUR_BLOCK_STORAGE_CLASS
@@ -60,6 +60,9 @@ The scheduler checks for registered outputs on peers before spending a CPU
 slot. It favors the local worker when it has room. Otherwise it checks idle
 cores, free memory, cgroup limits and memory pressure across ready peers.
 The selected builder rechecks capacity and reserves it before starting work.
+If another request took the slot, Nix releases its output locks and retries
+placement. If Nix has a local slot and both builders can offer the same
+number of cores, new work stays local.
 Transfers use authenticated, export-only Nix endpoints to copy missing inputs
 and return results. A successful build requires valid outputs on the caller.
 Publication and relocation continue independently.

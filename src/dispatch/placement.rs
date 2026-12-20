@@ -34,14 +34,13 @@ fn choose(job: &BuildRequest, offers: &[(u32, BuildOffer)]) -> Option<Assignment
     let local = offers
         .iter()
         .find(|(i, _)| *i == job.origin)
-        .map(|(_, offer)| offer);
+        .map_or(0, |(_, offer)| offer.idle);
     let peer = foreign()
         .filter(|(_, offer)| offer.idle > 0)
         .max_by_key(|(_, offer)| (offer.idle, offer.memory));
     let cores = if job.cores == 1 { 1 } else { 2 };
-    let fits = local.is_some_and(|offer| offer.idle >= cores);
     let target = match peer {
-        Some((target, _)) if !job.willing || !fits => *target,
+        Some((target, offer)) if !job.willing || local < offer.idle.min(cores) => *target,
         _ if job.willing => job.origin,
         _ => return None,
     };
@@ -252,6 +251,8 @@ mod tests {
         let local = request(1, true);
         let busy = request(1, false);
         assert_eq!(choose(&local, &offers([2, 4, 8])).unwrap().target, 1);
+        assert_eq!(choose(&local, &offers([1, 1, 1])).unwrap().target, 1);
+        assert_eq!(choose(&local, &offers([1, 1, 2])).unwrap().target, 3);
         assert_eq!(choose(&local, &offers([0, 5, 4])).unwrap().target, 2);
         assert_eq!(choose(&busy, &offers([9, 5, 7])).unwrap().target, 3);
         assert!(choose(&busy, &offers([9, 0, 0])).is_none());
