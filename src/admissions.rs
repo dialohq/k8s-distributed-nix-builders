@@ -160,6 +160,34 @@ impl Admissions {
         Ok(())
     }
 
+    fn decode(
+        id: &str,
+        manifest: &str,
+        plan: &str,
+        committed: bool,
+        mut relocated: impl FnMut(&String) -> Result<Option<Kind>>,
+    ) -> Result<Journal> {
+        let mut journal = Journal {
+            manifest: serde_json::from_str(manifest)?,
+            plan: serde_json::from_str(plan)?,
+            status: if committed {
+                Status::Committed
+            } else {
+                Status::Pending
+            },
+        };
+        journal.validate(id)?;
+        // A relocation updates every immutable batch containing this local path.
+        for (path, kind) in &mut journal.plan {
+            if *kind == Kind::Local {
+                if let Some(new_kind) = relocated(path)? {
+                    *kind = new_kind;
+                }
+            }
+        }
+        Ok(journal)
+    }
+
     pub fn get(&self, id: &str) -> Result<Option<Journal>> {
         let row: Option<(String, String, bool)> = self
             .0
@@ -170,30 +198,15 @@ impl Admissions {
             )
             .optional()?;
         row.map(|(manifest, plan, committed)| {
-            let mut journal = Journal {
-                manifest: serde_json::from_str(&manifest)?,
-                plan: serde_json::from_str(&plan)?,
-                status: if committed {
-                    Status::Committed
-                } else {
-                    Status::Pending
-                },
-            };
-            journal.validate(id)?;
-            // Batch plans are immutable; one indexed transition applies to every
-            // overlapping batch without rewriting their complete JSON manifests.
             let mut transition = self
                 .0
                 .prepare("SELECT kind FROM relocated_paths WHERE path=?1")?;
-            for (path, kind) in &mut journal.plan {
-                if *kind == Kind::Local {
-                    let relocated: Option<String> =
-                        transition.query_row([path], |r| r.get(0)).optional()?;
-                    if let Some(relocated) = relocated {
-                        *kind = serde_json::from_value(serde_json::Value::String(relocated))?;
-                    }
-                }
-            }
+            let journal = Self::decode(id, &manifest, &plan, committed, |path| {
+                let kind: Option<String> = transition.query_row([path], |r| r.get(0)).optional()?;
+                Ok(kind
+                    .map(|k| serde_json::from_value(serde_json::Value::String(k)))
+                    .transpose()?)
+            })?;
             ensure!(
                 self.known(journal.plan.keys())? == journal.plan,
                 "admission index differs from batch plan"
@@ -274,9 +287,13 @@ impl Admissions {
     }
 
     pub fn plan(&self) -> Result<BTreeMap<String, Kind>> {
+        self.kinds("SELECT path,kind FROM paths ORDER BY path")
+    }
+
+    fn kinds(&self, sql: &str) -> Result<BTreeMap<String, Kind>> {
         let rows = self
             .0
-            .prepare("SELECT path,kind FROM paths ORDER BY path")?
+            .prepare(sql)?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
@@ -294,8 +311,28 @@ impl Admissions {
     }
 
     pub fn for_each(&self, mut visit: impl FnMut(Journal) -> Result<()>) -> Result<()> {
-        for id in self.ids()? {
-            visit(self.get(&id)?.expect("fenced admission batch"))?;
+        let index = self.plan()?;
+        let relocated = self.kinds("SELECT path,kind FROM relocated_paths ORDER BY path")?;
+        let mut query = self
+            .0
+            .prepare("SELECT id,manifest,plan,committed FROM batches ORDER BY id")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let journal = Self::decode(
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str()?,
+                row.get(3)?,
+                |path| Ok(relocated.get(path).copied()),
+            )?;
+            ensure!(
+                journal
+                    .plan
+                    .iter()
+                    .all(|(path, kind)| index.get(path) == Some(kind)),
+                "admission index differs from batch plan"
+            );
+            visit(journal)?;
         }
         Ok(())
     }

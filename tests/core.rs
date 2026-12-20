@@ -42,6 +42,24 @@ fn validates_complete_closure_before_side_effects() {
     assert!(m.validate().is_err());
 }
 #[test]
+fn serialization_matches_persisted_batch_ids_with_and_without_realisations() {
+    let mut m = manifest();
+    for include in [false, true] {
+        if include {
+            m.realisations.insert(
+                "example!out".into(),
+                json!({"outPath":&P[11..], "dependentRealisations":{}, "signatures":[]}),
+            );
+        }
+        let sorted = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&m).unwrap(),
+            serde_json::to_vec(&sorted).unwrap()
+        );
+    }
+}
+
+#[test]
 fn canonical_identity_ignores_json_key_order_and_preserves_metadata() {
     let m = manifest();
     let mut v = serde_json::to_value(&m).unwrap();
