@@ -1,4 +1,6 @@
-//! Job processes stay below the current container's cgroup, without resource limits.
+//! Service processes and managed jobs stay inside the builder container.
+mod budget;
+
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -6,6 +8,30 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
+
+const MOUNT: &str = "/run/distributed-nix-cgroups";
+pub(crate) const SERVICE: &str = "distributed-nix-service";
+pub(crate) const JOBS: &str = "distributed-nix-jobs";
+
+pub(crate) fn pool_for(leaf: &Path) -> Option<PathBuf> {
+    let parent = leaf.parent()?;
+    if leaf.ends_with(SERVICE) {
+        let jobs = parent.join(JOBS);
+        return jobs.is_dir().then_some(jobs);
+    }
+    parent.ends_with(JOBS).then(|| parent.to_owned())
+}
+
+pub(crate) fn prepare() -> Result<PathBuf> {
+    let mount = Path::new(MOUNT);
+    let container = parent(mount)?;
+    budget::start(mount, &container)
+}
+
+pub(crate) fn jobs() -> Result<PathBuf> {
+    let leaf = membership(Path::new(MOUNT))?;
+    Ok(pool_for(&leaf).unwrap_or(leaf))
+}
 
 pub fn parent(mountpoint: &Path) -> Result<PathBuf> {
     fs::create_dir_all(mountpoint)?;
@@ -48,7 +74,19 @@ impl Group {
             fs::remove_dir(&path)?;
             anyhow::bail!("ARC requires kernel cgroup.kill support");
         }
+        if parent.ends_with(JOBS) {
+            if let Err(error) = budget::initialize(&path) {
+                let _ = fs::remove_dir(&path);
+                return Err(error);
+            }
+        }
         Ok(Self { path })
+    }
+
+    pub(crate) fn oom_killed(&self) -> bool {
+        fs::read_to_string(self.path.join("memory.events")).is_ok_and(|events| {
+            crate::ci::headroom::number(&events, "oom_kill").is_ok_and(|n| n > 0)
+        })
     }
 
     pub fn attach(&self, command: &mut tokio::process::Command, unprivileged: bool) -> Result<()> {

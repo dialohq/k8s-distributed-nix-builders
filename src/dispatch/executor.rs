@@ -259,7 +259,7 @@ impl Work {
             let req = serde_json::to_vec(&serde_json::json!({
                 "drv":job.drv,"outputs":job.outputs,"inputs":inputs,"source":proxy.uri,"cores":cores
             }))?;
-            let parent = crate::job_cgroup::membership(Path::new("/run/distributed-nix-cgroups"))?;
+            let parent = crate::job_cgroup::jobs()?;
             let group = Group::new(&parent, &lease.id)?;
             eprintln!(
                 "realising {} from builder {} with {} cores",
@@ -271,9 +271,18 @@ impl Work {
                 _ = self.progress.closed() => Ok(None),
                 status = self.realise(&group, &pool.node, &lease.id, &req) => status.map(Some),
             };
+            let oom = group.oom_killed();
             group.stop().await?;
-            let Some(status) = result? else { return Ok(()) };
-            status
+            if oom {
+                eprintln!("remote derivation {} killed by the OOM killer", job.drv);
+                event(
+                    Kind::Failed,
+                    b"remote derivation killed by the OOM killer\n",
+                )
+            } else {
+                let Some(status) = result? else { return Ok(()) };
+                status
+            }
         } else {
             event(Kind::Built, [])
         };

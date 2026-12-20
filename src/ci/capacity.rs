@@ -290,7 +290,7 @@ pub(super) fn acquire(label: &str, request: Request) -> Result<(Grant, Lock)> {
                 None => "waiting".to_owned(),
             };
             super::report(format_args!(
-                "capacity {label}: {detail}, {}/{} idle CPUs, {:.1} GiB after reserve, full PSI {}%, wait {:.2}s",
+                "capacity {label}: {detail}, {}/{} idle CPUs, {:.1} GiB after reserve, memory PSI {}%, wait {:.2}s",
                 room.idle,
                 room.cpus,
                 room.memory as f64 / GIB as f64,

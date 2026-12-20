@@ -81,6 +81,7 @@ from pathlib import Path
 config = json.loads(Path('/run/distributed-nix-arc.json').read_text())
 parent = Path(config['cgroup'])
 group = parent / 'arc-e2e'
+service = parent.parent / 'distributed-nix-service'
 ready = Path(config['ready'])
 assert ready.exists()
 group.mkdir()
@@ -94,7 +95,7 @@ while ready.exists():
     time.sleep(0.1)
 time.sleep(3)
 marker.write_text('finished')
-(parent / 'cgroup.procs').write_text('0')
+(service / 'cgroup.procs').write_text('0')
 group.rmdir()
 '''
     with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -152,6 +153,54 @@ def build_burst(name, command, local_jobs):
             assert build(pod, expressions[n], no_build=True) == result
 
 
+def check_job_budgets():
+    for pod in builders:
+        result = execute(pod, 'python3', '-c', '''
+import json, time
+from pathlib import Path
+pool = Path(json.loads(Path('/run/distributed-nix-arc.json').read_text())['cgroup'])
+service = pool.parent / 'distributed-nix-service'
+assert pool.name == 'distributed-nix-jobs'
+assert Path('/proc/self/cgroup').read_text().strip().endswith('/' + service.name)
+workers = list(pool.glob('arc-build-*'))
+if not workers:
+    raise SystemExit
+worker, = workers
+def value(group, name):
+    return int((group / name).read_text())
+def wait_for(predicate):
+    deadline = time.monotonic() + 4
+    while not predicate():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+assert value(worker, 'memory.oom.group') == 1
+assert (worker / 'cpu.max').read_text().startswith('max ')
+assert (pool / 'memory.pressure').read_text().startswith('some ')
+assert value(worker, 'memory.max') <= value(pool, 'memory.max')
+def high():
+    return value(worker, 'memory.high')
+wait_for(lambda: high() > value(worker, 'memory.max') * 0.7)
+single = high()
+fixture = pool / 'arc-budget-fixture'
+fixture.mkdir()
+try:
+    (fixture / 'cgroup.procs').write_text('0')
+    Path('/proc/self/comm').write_text('Runner.Listener')
+    wait_for(lambda: value(fixture, 'cpu.weight') == 10)
+    assert high() > single * 0.7
+    Path('/proc/self/comm').write_text('Runner.Worker')
+    wait_for(lambda: value(fixture, 'cpu.weight') == 100 and high() < single * 0.7)
+finally:
+    (service / 'cgroup.procs').write_text('0')
+    fixture.rmdir()
+wait_for(lambda: high() > single * 0.7)
+print('ok')
+''')
+        if result.stdout.strip() == 'ok':
+            return
+    raise AssertionError('no active remote worker')
+
+
 def scheduled_builds(name):
     command = ('nix', 'build', '--no-link', '--print-out-paths', '--impure',
                '--option', 'substituters', '', '-L')
@@ -169,13 +218,19 @@ def scheduled_builds(name):
     passed('propagate_native_failure_without_retry')
 
     slow = expression(name + '-slow', before='sleep 60;')
-    job = execute(builders[0], *command, '--timeout', '1', '--expr', slow, check=False)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        pending = pool.submit(execute, builders[0], *command, '--timeout', '15', '--expr', slow, check=False)
+        eventually(check_job_budgets, timeout=12)
+        passed('dynamic_job_budgets')
+        job = pending.result()
     assert job.returncode != 0 and 'timed out' in job.stderr, job
     def no_workers():
         for pod in builders:
             execute(pod, 'python3', '-c', '''
+import json
 from pathlib import Path
-parent = Path('/run/distributed-nix-cgroups') / Path('/proc/self/cgroup').read_text().strip().split('0::/')[1]
+parent = Path(json.loads(Path('/run/distributed-nix-arc.json').read_text())['cgroup'])
+assert parent.is_dir()
 assert not list(parent.glob('arc-build-*'))
 ''')
     eventually(no_workers, timeout=30)

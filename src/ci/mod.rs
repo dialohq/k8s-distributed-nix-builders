@@ -1,6 +1,6 @@
 //! ARC admission and nix-fast-build adapters.
 mod capacity;
-mod headroom;
+pub(crate) mod headroom;
 mod plan;
 pub(crate) use capacity::remote_capacity;
 

@@ -60,7 +60,8 @@ builder container; builds and detached descendants inherit it. Completion or
 RPC disconnection kills this cgroup and waits for the kernel's `populated 0`
 event before deleting the workspace and releasing the slot. Failed cleanup
 poisons the slot and fails the pod's health probe. This requires Linux cgroup v2
-with `cgroup.kill` support; no CPU or memory limit is introduced by these groups.
+with `cgroup.kill` support and the CPU and memory controllers.
+See [job budgets](../README.md#job-budgets) for the controls on running jobs.
 
 Job-specific Nix root leases remain held by the daemon even between Nix client
 connections. Online GC can retire those roots only after the job's processes

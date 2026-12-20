@@ -50,7 +50,7 @@ pub struct Runtime {
 }
 
 pub fn prepare() -> Result<()> {
-    let cgroup = crate::job_cgroup::parent(Path::new("/run/distributed-nix-cgroups"))?;
+    let cgroup = crate::job_cgroup::prepare()?;
     let image: serde_json::Value =
         serde_json::from_slice(&fs::read("/etc/distributed-nix/runtime.json")?)?;
     let Some(program) = image["githubRunner"].as_str() else {
@@ -220,6 +220,17 @@ fn phase(cgroup: &Path, id: &str) -> Phase {
     let Ok(pids) = fs::read_to_string(cgroup.join(format!("arc-{id}/cgroup.procs"))) else {
         return Phase::Starting;
     };
+    phase_of(&pids)
+}
+
+pub(crate) fn listening(path: &Path) -> bool {
+    let Ok(pids) = fs::read_to_string(path.join("cgroup.procs")) else {
+        return false;
+    };
+    pids.lines().count() <= 2 && matches!(phase_of(&pids), Phase::Listening)
+}
+
+fn phase_of(pids: &str) -> Phase {
     let mut phase = Phase::Starting;
     for pid in pids.lines().filter_map(|s| s.parse::<u32>().ok()) {
         if let Ok(name) = fs::read_to_string(format!("/proc/{pid}/comm")) {
@@ -532,6 +543,12 @@ impl RunnerPool for Service {
                     _ = input.message() => anyhow::bail!("ARC attachment ended"),
                 }
             }.await;
+            let result = if group.oom_killed() {
+                eprintln!("ARC job {} exceeded its memory budget", claim.id);
+                Err(anyhow::anyhow!("ARC job killed by the OOM killer"))
+            } else {
+                result
+            };
             let cleanup = async {
                 group.stop().await?;
                 if socket.try_exists()? {

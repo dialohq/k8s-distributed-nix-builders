@@ -9,7 +9,7 @@ nodes meet the [kernel and storage requirements](#requirements-and-current-bound
 
 ```sh
 helm upgrade --install nix-builders \
-  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.18 \
+  oci://ghcr.io/dialohq/charts/k8s-distributed-nix-builders --version 0.4.19 \
   --namespace nix-builders --create-namespace \
   --set store.storageClass=YOUR_BLOCK_STORAGE_CLASS \
   --set builders.storageClass=YOUR_BLOCK_STORAGE_CLASS
@@ -19,7 +19,7 @@ kubectl exec -n nix-builders -it nix-builders-nix-builder-0 -- nix --version
 
 To build from source, use `nix build .#image`, load/publish the image to your cluster, and install `./deploy/chart` with the corresponding `image.repository` and `image.tag`. Package the chart with `helm package deploy/chart`. For GitOps, create a Secret containing a 32–256 byte `token` key and set `auth.existingSecret` to its name; otherwise Helm generates and preserves the token on upgrade. Never commit a real token in values files.
 
-The chart creates one store StatefulSet, a three-member warm builder StatefulSet, Services, a NetworkPolicy, and PVCs. CPU and memory requests guide scheduling; there are no resource limits by default. See [values.yaml](deploy/chart/values.yaml).
+The chart creates one store StatefulSet, a three-member warm builder StatefulSet, Services, a NetworkPolicy, and PVCs. Kubernetes schedules pods using the requests in [values.yaml](deploy/chart/values.yaml). Builders adjust job memory budgets at runtime.
 
 ## Architecture
 
@@ -81,6 +81,29 @@ can be replaced once if a separate ready peer can take over. A derivation
 failure is returned directly. Assignments are in memory. A partition or
 coordinator restart can cause duplicate work.
 
+### Job budgets
+
+Each builder keeps its services and its jobs in separate cgroup v2 branches
+inside the container. Each remote build and each ARC attachment has a job
+cgroup. An ARC job includes its private Nix daemon and local builds. The
+ordinary shared Nix daemon belongs to the service branch.
+
+Every 250 ms the builder samples available host memory and the limits and
+usage of its ancestors. It leaves one eighth of RAM free, up to 5 GiB.
+Active jobs keep their resident memory and share the remaining space.
+When the free reserve falls short, the controller reduces soft budgets in
+proportion to resident use. Idle listeners keep 128 MiB of extra room.
+The kernel can throttle a job above its soft budget. The pool and individual
+jobs also have hard ceilings with half the reserve. The controller gives
+existing allocations room to contract when another workload grows.
+
+The kernel kills an out-of-memory job as a unit. A remote build reports
+that failure to its subscribers. The controller leaves CPU quotas unchanged
+and uses CPU weights of 100 for active jobs and 10 for idle listeners.
+Admission and remote placement sample the pool's memory pressure as well
+as host pressure. They pause new reservations at 1% memory stall time
+over the last ten seconds.
+
 ## Requirements and current boundaries
 
 - Linux x86-64 nodes with kernel NFS client and server support (`nfs` and `nfsd` modules loaded; Linux 5.8 or newer), privileged pods, and mount namespace support. This is ordinary Kubernetes, but not compatible with a restricted Pod Security policy.
@@ -90,7 +113,7 @@ coordinator restart can cause duplicate work.
 - Pool membership is chosen at installation and recorded on each PVC. Resizing an existing pool is deliberately rejected until a retirement protocol exists. Missing participants prevent GC. Do not force-delete a pod whose old process may still be running.
 - Roots acquired through a builder remain pinned for that pod's lifetime. Replacing the pod retires those pins after surviving leases close, while keeping its database and cache. This is conservative, not per-job reclamation.
 - A single store pod is a storage availability dependency. Pod replacement recovers its PVC; this is not a highly available NFS service.
-- Builders require cgroup v2 with `cgroup.kill` for worker cleanup. Nix is pinned to **2.33.6** for the C++ API and hook protocol.
+- Builders require cgroup v2 with CPU and memory controller delegation, `cgroup.kill` for worker cleanup and a runtime that supports exec probes after the container init moves into a child cgroup. Nix is pinned to **2.33.6** for the C++ API and hook protocol.
 - Each [ARC client](deploy/ARC.md) reserves one slot on one warm builder. Scale listeners and build concurrency independently within the fixed pool.
 
 Conflicting content-addressed realisations remain errors and retain their pending roots. Unrelated outputs continue publishing. Startup reports and defers conflicting shared publication batches while admitting compatible batches, so a retained local result does not prevent the builder from becoming ready. The deferred batches remain available for a later retry. The system does not resolve nondeterministic build outputs.
