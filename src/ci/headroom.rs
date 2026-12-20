@@ -6,8 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MIB: u64 = 1 << 20;
-pub(super) const GIB: u64 = 1024 * MIB;
+pub(crate) const MIB: u64 = 1 << 20;
+pub(crate) const GIB: u64 = 1024 * MIB;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Room {
@@ -17,8 +17,28 @@ pub(super) struct Room {
     pub pressure: f64,
 }
 
-fn reserve(total: u64, available: u64) -> u64 {
-    available.saturating_sub((total / 8).min(5 * GIB))
+pub(crate) fn reserve(total: u64) -> u64 {
+    (total / 8).min(5 * GIB)
+}
+
+pub(crate) fn host_memory() -> Result<(u64, u64)> {
+    let mem = fs::read_to_string("/proc/meminfo")?;
+    Ok((
+        number(&mem, "MemTotal:")? * 1024,
+        number(&mem, "MemAvailable:")? * 1024,
+    ))
+}
+
+pub(crate) fn memory_limit(path: &Path) -> Result<Option<u64>> {
+    let mut limit = u64::MAX;
+    for key in ["memory.max", "memory.high"] {
+        if let Some(s) = read_optional(&path.join(key))? {
+            if s.trim() != "max" {
+                limit = limit.min(s.trim().parse()?);
+            }
+        }
+    }
+    Ok((limit != u64::MAX).then_some(limit))
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {
@@ -29,7 +49,7 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn number(text: &str, name: &str) -> Result<u64> {
+pub(crate) fn number(text: &str, name: &str) -> Result<u64> {
     text.lines()
         .find_map(|line| {
             let mut fields = line.split_whitespace();
@@ -40,10 +60,10 @@ fn number(text: &str, name: &str) -> Result<u64> {
         .map_err(Into::into)
 }
 
-fn full_pressure(text: &str) -> Result<f64> {
+fn pressure(text: &str, prefix: &str) -> Result<f64> {
     let value: f64 = text
         .lines()
-        .find_map(|line| line.strip_prefix("full avg10="))
+        .find_map(|line| line.strip_prefix(prefix))
         .and_then(|line| line.split_whitespace().next())
         .context("missing memory PSI")?
         .parse()?;
@@ -118,15 +138,10 @@ impl Limits {
             room.cpus = room.cpus.min(quota.ceil() as usize);
             room.idle = room.idle.min((quota - used).ceil() as usize);
         }
-        let mut limit = u64::MAX;
-        for key in ["memory.max", "memory.high"] {
-            if let Some(s) = read_optional(&self.path.join(key))? {
-                if s.trim() != "max" {
-                    limit = limit.min(s.trim().parse()?);
-                }
-            }
-        }
-        if limit != u64::MAX {
+        // Reservations cover the whole pool. A borrower's current share cannot
+        // determine whether the next reservation fits.
+        let pool = self.path.ends_with(crate::job_cgroup::JOBS);
+        if !pool && let Some(limit) = memory_limit(&self.path)? {
             let current: u64 = fs::read_to_string(self.path.join("memory.current"))?
                 .trim()
                 .parse()?;
@@ -134,13 +149,15 @@ impl Limits {
                 &fs::read_to_string(self.path.join("memory.stat"))?,
                 "inactive_file",
             )?;
-            room.memory = room.memory.min(reserve(
-                limit,
-                limit.saturating_sub(current.saturating_sub(inactive)),
-            ));
+            room.memory = room.memory.min(
+                limit
+                    .saturating_sub(current.saturating_sub(inactive))
+                    .saturating_sub(reserve(limit)),
+            );
         }
         if let Some(psi) = read_optional(&self.path.join("memory.pressure"))? {
-            room.pressure = room.pressure.max(full_pressure(&psi)?);
+            let prefix = if pool { "some avg10=" } else { "full avg10=" };
+            room.pressure = room.pressure.max(pressure(&psi, prefix)?);
         }
         Ok(())
     }
@@ -158,7 +175,7 @@ fn hierarchy(root: &Path, membership: &str) -> Result<Vec<Limits>> {
     if relative.split('/').all(|c| c != ".." && c != ".") {
         let child = root.join(relative.trim_start_matches('/'));
         if child.is_dir() {
-            leaf = child;
+            leaf = crate::job_cgroup::pool_for(&child).unwrap_or(child);
         }
     }
     leaf.ancestors()
@@ -202,13 +219,10 @@ fn measure(ceiling: Option<usize>, first_ms: u64) -> Result<Room> {
             break;
         }
     }
-    let mem = fs::read_to_string("/proc/meminfo")?;
-    room.memory = reserve(
-        number(&mem, "MemTotal:")? * 1024,
-        number(&mem, "MemAvailable:")? * 1024,
-    );
+    let (total, available) = host_memory()?;
+    room.memory = available.saturating_sub(reserve(total));
     if let Some(psi) = read_optional(Path::new("/proc/pressure/memory"))? {
-        room.pressure = full_pressure(&psi)?;
+        room.pressure = pressure(&psi, "full avg10=")?;
     }
     for limit in limits {
         limit.apply(&mut room, start.elapsed())?;
@@ -264,8 +278,39 @@ mod tests {
             (room.cpus, room.idle, room.memory, room.pressure),
             (3, 1, 6 * GIB + GIB / 2, 1.5)
         );
-        assert_eq!(reserve(64 * GIB, 12 * GIB), 7 * GIB);
+        assert_eq!(reserve(64 * GIB), 5 * GIB);
         assert!(quota("1000 0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn evaluation_and_remote_bids_see_the_same_pool_pressure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = dir.path().join(crate::job_cgroup::SERVICE);
+        let pool = dir.path().join(crate::job_cgroup::JOBS);
+        let leaf = pool.join("arc-test");
+        fs::create_dir(&service)?;
+        fs::create_dir_all(&leaf)?;
+        fs::write(leaf.join("memory.high"), GIB.to_string())?;
+        fs::write(pool.join("memory.max"), (12 * GIB).to_string())?;
+        fs::write(
+            pool.join("memory.pressure"),
+            "some avg10=2.3\nfull avg10=0.0",
+        )?;
+        for path in [service, leaf] {
+            let relative = path.strip_prefix(dir.path())?;
+            let limits = hierarchy(dir.path(), &format!("0::/{}", relative.display()))?;
+            let mut room = Room {
+                cpus: 12,
+                idle: 5,
+                memory: 11 * GIB,
+                pressure: 0.0,
+            };
+            for limit in limits {
+                limit.apply(&mut room, Duration::from_secs(1))?;
+            }
+            assert_eq!((room.memory, room.pressure), (11 * GIB, 2.3));
+        }
         Ok(())
     }
 }
