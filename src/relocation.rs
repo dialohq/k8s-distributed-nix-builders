@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
     time::Duration,
 };
 
@@ -18,6 +20,26 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Intent {
     kinds: BTreeMap<String, Kind>,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+struct Protected {
+    groups: BTreeMap<PathBuf, (u64, u64, i64, i64)>,
+    pending: BTreeSet<String>,
+}
+
+impl Protected {
+    fn snapshot(node: &Node, pending: &BTreeMap<String, Value>) -> Result<Self> {
+        let mut groups = BTreeMap::new();
+        for dir in node.client_root_directories()? {
+            let m = dir.metadata()?;
+            groups.insert(dir, (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()));
+        }
+        Ok(Self {
+            groups,
+            pending: pending.keys().cloned().collect(),
+        })
+    }
 }
 
 impl Node {
@@ -82,7 +104,6 @@ impl Node {
                 }
                 crate::linux::bind(&source, &target)?;
             }
-            use std::os::unix::fs::MetadataExt;
             let mounted = target.metadata()?;
             ensure!(
                 (metadata.dev(), metadata.ino()) == (mounted.dev(), mounted.ino()),
@@ -106,10 +127,20 @@ impl Node {
     }
 
     pub fn relocate(&self, seed: &[String], pods: &BTreeSet<String>) -> Result<Value> {
+        self.relocate_pass(seed, pods, &mut None)
+    }
+
+    fn relocate_pass(
+        &self,
+        seed: &[String],
+        pods: &BTreeSet<String>,
+        retained: &mut Option<Protected>,
+    ) -> Result<Value> {
         let Some(_gate) = Lock::try_exclusive(&self.base.join("maintenance.lock"))? else {
             return Ok(json!({"deferred":"native clients active"}));
         };
-        let Some(_operation) = Lock::try_exclusive(&self.base.join("online-operation.lock"))? else {
+        let Some(_operation) = Lock::try_exclusive(&self.base.join("online-operation.lock"))?
+        else {
             return Ok(json!({"deferred":"online operation active"}));
         };
         ensure!(
@@ -133,30 +164,26 @@ impl Node {
         let mut db = Admissions::open(&self.base.join("admissions"))?;
         let pending = db.relocations()?;
         if pending.is_empty() {
+            *retained = None;
             return Ok(json!({"relocated":0}));
         }
 
-        let mut protected = self.client_roots()?;
-        protected.extend(seed.iter().cloned());
-        if !protected.is_empty() {
-            let roots: Vec<_> = protected.into_iter().collect();
-            let valid: Vec<String> =
-                serde_json::from_value(native::valid_paths(&self.root, &roots)?)?;
-            protected = if valid.is_empty() {
-                BTreeSet::new()
-            } else {
-                native::dump(&self.root, &valid)?
-                    .paths
-                    .into_keys()
-                    .collect()
-            };
+        let snapshot = Protected::snapshot(self, &pending)?;
+        // A retained set may only skip work. Every move requires a fresh native closure.
+        if retained.as_ref() == Some(&snapshot) {
+            return Ok(json!({"relocated":0,"retained":pending.len(),"unchanged":true}));
         }
+        *retained = None;
+        let mut live = self.client_roots()?;
+        live.extend(seed.iter().cloned());
+        let protected = native::valid_closure(&self.root, &live)?;
         let paths: Vec<_> = pending
             .keys()
             .filter(|p| !protected.contains(*p))
             .cloned()
             .collect();
         if paths.is_empty() {
+            *retained = Some(snapshot);
             return Ok(json!({"relocated":0,"retained":pending.len()}));
         }
         let current = native::dump(&self.root, &paths)?;
@@ -214,10 +241,67 @@ impl Node {
             .ok()
             .into_iter()
             .collect();
+        let mut retained = None;
         loop {
-            let report = self.relocate(&seed, &pods)?;
+            let report = self.relocate_pass(&seed, &pods, &mut retained)?;
             durable(&self.base.join("relocator-status.json"), &report)?;
             std::thread::sleep(Duration::from_secs(5));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::symlink, path::Path, process::Command};
+
+    #[test]
+    fn only_unchanged_protected_sets_skip_the_native_walk() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let node = Node {
+            base: tmp.path().join("base"),
+            root: tmp.path().join("worker"),
+            ..Default::default()
+        };
+        fs::create_dir(&node.base)?;
+        durable(&node.base.join("ready"), &json!({}))?;
+        let drv = capture(
+            Command::new("nix-instantiate")
+                .arg("--store")
+                .arg(&node.root)
+                .arg("--expr")
+                .arg(
+                    r#"derivation { name="pin"; system=builtins.currentSystem;
+                 builder="/bin/sh"; src=builtins.toFile "input" "retain"; }"#,
+                ),
+        )?;
+        let drv = drv.trim().to_owned();
+        let closure = native::dump(&node.root, std::slice::from_ref(&drv))?;
+        let group = crate::online::group(&node.base, &node.root, Some("live"))?;
+        let dir = node.client_root_directories()?.pop_first().unwrap();
+        symlink(&drv, dir.join(Path::new(&drv).file_name().unwrap()))?;
+        let mut db = Admissions::open(&node.base.join("admissions"))?;
+        let mut retained = None;
+        let pods = BTreeSet::new();
+        let pass = |last: &mut Option<Protected>| node.relocate_pass(&[], &pods, last);
+        db.queue_relocations(&BTreeMap::from([(
+            drv.clone(),
+            closure.paths[&drv].clone(),
+        )]))?;
+        assert_eq!(pass(&mut retained)?["retained"], 1);
+        assert_eq!(pass(&mut retained)?["unchanged"], true);
+        db.queue_relocations(&closure.paths)?;
+        assert_eq!(pass(&mut retained)?["retained"], 2);
+        assert_eq!(pass(&mut retained)?["unchanged"], true);
+        let another = crate::online::group(&node.base, &node.root, Some("new"))?;
+        assert!(pass(&mut retained)?["unchanged"].is_null());
+        assert_eq!(pass(&mut retained)?["unchanged"], true);
+        drop(another);
+        assert!(pass(&mut retained)?["unchanged"].is_null());
+        assert_eq!(pass(&mut retained)?["unchanged"], true);
+        let _hold = Lock::acquire(&node.base.join("maintenance.lock"), true)?;
+        assert!(pass(&mut retained)?["deferred"].is_string());
+        drop(group);
+        Ok(())
     }
 }

@@ -226,7 +226,7 @@ public:
 
 nlohmann::json invoke(uint32_t op, const char *uri, const nlohmann::json &input)
 {
-    if (op < DISTRIBUTED_NIX_DUMP || op > 14)
+    if (op < DISTRIBUTED_NIX_DUMP || op > 15)
         throw std::invalid_argument("unknown Nix bridge operation");
     std::call_once(initialized, [] { nix::initNix(); });
     auto store = nix::openStore(uri);
@@ -287,6 +287,15 @@ nlohmann::json invoke(uint32_t op, const char *uri, const nlohmann::json &input)
             }
         }
         return result;
+    }
+    if (op == 15) {
+        nix::StorePathSet roots, closure;
+        for (auto & name : input.get<std::vector<std::string>>()) {
+            auto path = store->parseStorePath(name);
+            if (store->isValidPath(path)) roots.insert(path);
+        }
+        store->computeFSClosure(roots, closure);
+        return store->printStorePathSet(closure);
     }
     if (op == 6) {
         std::vector<std::string> valid;
