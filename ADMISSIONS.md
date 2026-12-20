@@ -6,6 +6,13 @@ the native Nix bridge. Its database is
 separate from both the worker's native Nix database and the host's Nix database.
 There is no new server, distributed database, or database on NFS.
 
+The publisher passes the validated canonical manifest's complete path set
+to Nix for transfer. Nix queries the destination for missing paths and
+sorts their dependencies before sending data. Admission checks every record
+for conflicts. Only new paths and changes to signatures or trust flags
+require path registration. Realisations are still validated and registered
+in dependency order.
+
 Two tables replace the historical JSON scan:
 
 - `paths` indexes each known store path and its local/copy/symlink/mount kind.

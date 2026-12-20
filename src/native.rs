@@ -169,6 +169,40 @@ pub fn serve(trusted: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_checked_closure_to_a_partially_warm_store() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("destination");
+        let drv = crate::util::capture(
+            std::process::Command::new("nix-instantiate")
+                .args(["--store", source.to_str().unwrap(), "--expr"])
+                .arg(
+                    r#"derivation {
+                    name = "closure-test";
+                    system = builtins.currentSystem;
+                    builder = "/bin/sh";
+                    src = builtins.toFile "input" "hello";
+                }"#,
+                ),
+        )?;
+        let roots = [drv.trim().to_owned()];
+        let manifest = dump(&source, &roots)?;
+        assert_eq!(manifest.paths.len(), 2);
+        let input = manifest.paths.keys().find(|p| *p != &roots[0]).unwrap();
+        let target_uri = target.to_str().unwrap();
+        copy(&source, target_uri, std::slice::from_ref(input))?;
+        let mut incomplete = manifest.clone();
+        incomplete.paths.remove(input);
+        assert!(copy_manifest(&source, target_uri, &incomplete).is_err());
+        for _ in 0..2 {
+            assert_eq!(copy_manifest(&source, target_uri, &manifest)?["paths"], 2);
+            assert_eq!(dump(&target, &roots)?.paths.len(), 2);
+        }
+        Ok(())
+    }
+
     #[test]
     fn cpp_errors_return_to_rust_repeatedly() {
         // Neither JSON parse exceptions nor invalid operation exceptions escape.
@@ -232,6 +266,16 @@ pub fn copy(root: &Path, target: &str, paths: &[String]) -> Result<Value> {
         12,
         root,
         &serde_json::to_vec(&serde_json::json!({"target":target,"paths":paths}))?,
+    )
+}
+
+pub(crate) fn copy_manifest(root: &Path, target: &str, manifest: &Manifest) -> Result<Value> {
+    manifest.validate()?;
+    let paths = manifest.paths.keys().collect::<Vec<_>>();
+    call(
+        12,
+        root,
+        &serde_json::to_vec(&serde_json::json!({"target":target,"paths":paths,"closed":true}))?,
     )
 }
 

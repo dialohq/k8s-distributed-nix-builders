@@ -175,7 +175,7 @@ impl Cluster {
     pub(crate) fn lease(&self) -> Result<tonic::Streaming<crate::online_rpc::wire::Empty>> {
         self.runtime.block_on(self.origin.lease())
     }
-    fn copy(&self, source: usize, paths: &[String]) -> Result<()> {
+    fn copy(&self, source: usize, manifest: &Manifest) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let source_socket = directory.path().join("source.sock");
         let destination_socket = directory.path().join("origin.sock");
@@ -185,10 +185,10 @@ impl Cluster {
                 self.origin.proxy(&destination_socket)?,
             ))
         })?;
-        crate::native::copy(
+        crate::native::copy_manifest(
             Path::new(&format!("unix://{}", source_socket.display())),
             &format!("unix://{}", destination_socket.display()),
-            paths,
+            manifest,
         )?;
         Ok(())
     }
@@ -252,7 +252,7 @@ impl Cluster {
         let id = m.id()?;
         self.with_manifest(0, m, |file| {
             self.call_json(0, &["reserve".into(), file.clone()])?;
-            self.copy(node, paths)?;
+            self.copy(node, m)?;
             self.call_json(0, &["commit".into(), file])
         })?;
         let publish_seconds = start.elapsed().as_secs_f64();
